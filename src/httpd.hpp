@@ -31,6 +31,7 @@ public:
     bool writeRaw(const std::string& data);
     void end();
     bool finished() const { return finished_; }
+    bool started() const { return started_; }
     bool streaming() const { return started_ && !finished_; }
 
 private:

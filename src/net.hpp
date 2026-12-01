@@ -23,5 +23,8 @@ struct HttpReq {
     int receiveTimeoutMs = 60000;
 };
 
+using HttpStartFn = std::function<bool(int status, const std::map<std::string, std::string>& headers)>;
+
 HttpResp httpRequest(const HttpReq& req);
-HttpResp httpRequestStream(const HttpReq& req, const std::function<bool(const char*, size_t)>& onData);
+HttpResp httpRequestStream(const HttpReq& req, const std::function<bool(const char*, size_t)>& onData,
+                           const HttpStartFn& onStart = nullptr);

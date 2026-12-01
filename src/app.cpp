@@ -36,6 +36,8 @@ struct Candidate {
 };
 using EmitFn = std::function<void(const std::string&, const json&)>;
 
+int estTokens(const std::string& s);
+
 Settings snapshotSettings(AppState& st) {
     std::lock_guard<std::mutex> lk(st.mtx);
     return st.settings;
@@ -146,6 +148,101 @@ std::string providerBase(const Provider& p, const ProviderCfg& cfg, std::string&
     }
     while (!b.empty() && b.back() == '/') b.pop_back();
     return b;
+}
+
+struct CapPick {
+    const char* provider;
+    const char* model;
+};
+
+const std::vector<CapPick>& visionPicks() {
+    static const std::vector<CapPick> v = {
+        {"google", "gemini-2.5-flash"},
+        {"openrouter", "google/gemini-2.0-flash-exp:free"},
+        {"groq", "meta-llama/llama-4-scout-17b-16e-instruct"},
+        {"mistral", "pixtral-12b-2409"},
+        {"nvidia", "meta/llama-3.2-90b-vision-instruct"},
+    };
+    return v;
+}
+
+const std::vector<CapPick>& embeddingPicks() {
+    static const std::vector<CapPick> v = {
+        {"google", "text-embedding-004"},
+        {"mistral", "mistral-embed"},
+        {"cohere", "embed-english-v3.0"},
+        {"nvidia", "nvidia/nv-embedqa-e5-v5"},
+        {"together", "BAAI/bge-large-en-v1.5"},
+        {"deepinfra", "BAAI/bge-base-en-v1.5"},
+        {"siliconflow", "BAAI/bge-m3"},
+    };
+    return v;
+}
+
+double providerScore(const ProviderStat& s) {
+    int total = s.ok + s.fail;
+    double score = total ? (double)s.fail / total * 60.0 : 0.0;
+    if (s.consecFail >= 3 && nowMs() - s.lastFailAt < 600000) score += 300.0;
+    if (s.emaMs > 0) score += std::min(s.emaMs / 2000.0, 15.0);
+    return score;
+}
+
+void orderByHealth(AppState& st, std::vector<Candidate>& cands) {
+    if (cands.size() < 2) return;
+    std::map<std::string, double> scores;
+    {
+        std::lock_guard<std::mutex> lk(st.statMtx);
+        for (auto& [id, s] : st.stats) scores[id] = providerScore(s);
+    }
+    std::stable_sort(cands.begin(), cands.end(), [&](const Candidate& a, const Candidate& b) {
+        auto ia = scores.find(a.provider), ib = scores.find(b.provider);
+        double sa = ia == scores.end() ? 0.0 : ia->second;
+        double sb = ib == scores.end() ? 0.0 : ib->second;
+        return sa < sb;
+    });
+}
+
+void usageSaveLocked(AppState& st) {
+    json evs = json::array();
+    for (auto& e : st.usage)
+        evs.push_back(json{{"ts", e.ts},
+                           {"kind", e.kind},
+                           {"provider", e.provider},
+                           {"model", e.model},
+                           {"error", e.error},
+                           {"status", e.status},
+                           {"latencyMs", e.latencyMs},
+                           {"inTok", e.inTokens},
+                           {"outTok", e.outTokens}});
+    writeFileAtomic(pathJoin(st.dataDir, "usage.json"),
+                    json{{"day", st.usageDay}, {"today", st.usageToday}, {"events", evs}}.dump());
+}
+
+// Picks a vision-capable provider/model pair to front image-bearing requests.
+std::vector<Candidate> supportedPicks(AppState& st, const std::vector<CapPick>& picks) {
+    std::vector<Candidate> out;
+    for (auto& c : picks) {
+        Provider p;
+        if (!findAnyProvider(st, c.provider, p)) continue;
+        ProviderCfg cfg = providerCfg(st, c.provider);
+        if (!cfg.enabled) continue;
+        if (cfg.key.empty() && !p.keyless) continue;
+        out.push_back({c.provider, c.model});
+    }
+    return out;
+}
+
+bool bodyHasImages(const json& in) {
+    if (!in.contains("messages") || !in["messages"].is_array()) return false;
+    for (auto& m : in["messages"]) {
+        if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
+        for (auto& part : m["content"])
+            if (part.is_object()) {
+                std::string t = part.value("type", std::string(""));
+                if (t == "image_url" || t == "input_image" || t == "image") return true;
+            }
+    }
+    return false;
 }
 
 void applyAuth(HttpReq& req, const Provider& p, const ProviderCfg& cfg) {
@@ -807,6 +904,24 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
         run.error = "no routes available — enable a provider or set a chain in Settings";
         return run;
     }
+    orderByHealth(st, cands);
+    int64_t startMs = nowMs();
+    int inTok = 0;
+    for (auto& m : msgs) inTok += estTokens(m.content);
+    auto finish = [&](bool ok) {
+        UsageEvent ev;
+        ev.ts = nowMs();
+        ev.kind = "chat";
+        ev.provider = run.provider;
+        ev.model = run.model;
+        ev.error = ok ? "" : run.error;
+        ev.status = ok ? 200 : 502;
+        ev.latencyMs = (int)(nowMs() - startMs);
+        ev.inTokens = inTok;
+        ev.outTokens = estTokens(run.text);
+        recordUsage(st, ev);
+        return run;
+    };
     int64_t deadline = nowMs() + 240000;
     std::vector<std::string> errs;
     for (size_t i = 0; i < cands.size(); ++i) {
@@ -843,27 +958,31 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
             emit("token", json{{"v", t}});
             return true;
         };
+        int64_t t0 = nowMs();
         AttemptOutcome r;
         if (p->kind == "horde") r = attemptHorde(*p, cfg, base, c.model, msgs, prm, onTok);
         else if (p->api == "anthropic") r = attemptAnthropic(*p, cfg, base, c.model, msgs, prm, onTok);
         else r = attemptOpenAI(*p, cfg, base, c.model, msgs, prm, onTok);
+        recordStat(st, c.provider, r.ok, (int)(nowMs() - t0), r.error);
         if (r.ok) {
             run.ok = true;
             run.provider = c.provider;
             run.model = c.model;
-            return run;
+            return finish(true);
         }
-        if (committed) {
-            run.error = r.error;
-            run.provider = c.provider;
-            run.model = c.model;
-            return run;
-        }
+        run.provider = c.provider;
+        run.model = c.model;
         errs.push_back(c.provider + "/" + c.model + ": " + r.error);
+        if (committed) {
+            // Tokens already reached the client; keep what was written and splice the rest
+            // from the next candidate instead of dropping the reply.
+            emit("fail", json{{"provider", c.provider}, {"model", c.model}, {"error", r.error}, {"recovered", true}});
+            continue;
+        }
         emit("fail", json{{"provider", c.provider}, {"model", c.model}, {"error", r.error}});
     }
     run.error = errs.empty() ? "all routes failed" : errs.back();
-    return run;
+    return finish(false);
 }
 
 int estTokens(const std::string& s) { return (int)(s.size() / 4) + 1; }
@@ -884,7 +1003,9 @@ json settingsJson(const Settings& s) {
                 {"apiPort", s.apiPort},
                 {"apiHost", s.apiHost},
                 {"apiToken", s.apiToken},
-                {"autoStartServer", s.autoStartServer}};
+                {"autoStartServer", s.autoStartServer},
+                {"visionFallback", s.visionFallback},
+                {"runAtLogin", s.runAtLogin}};
 }
 
 ChatParams chatParamsFrom(const json& in, const Settings& s) {
@@ -1051,6 +1172,11 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         }
         if (in.contains("apiToken") && in["apiToken"].is_string()) s.apiToken = in["apiToken"].get<std::string>();
         if (in.contains("autoStartServer") && in["autoStartServer"].is_boolean()) s.autoStartServer = in["autoStartServer"].get<bool>();
+        if (in.contains("visionFallback") && in["visionFallback"].is_boolean()) s.visionFallback = in["visionFallback"].get<bool>();
+        if (in.contains("runAtLogin") && in["runAtLogin"].is_boolean()) {
+            s.runAtLogin = in["runAtLogin"].get<bool>();
+            setRunAtLogin(s.runAtLogin);
+        }
         if (in.contains("lastProvider") && in["lastProvider"].is_string()) s.lastProvider = in["lastProvider"].get<std::string>();
         if (in.contains("lastModel") && in["lastModel"].is_string()) s.lastModel = in["lastModel"].get<std::string>();
         // Binding to all interfaces with no token would expose the API to the LAN.
@@ -1315,6 +1441,213 @@ std::string requestedModelFor(const json& in) {
     return in.value("model", std::string("auto"));
 }
 
+// ---------- passthrough helpers ----------
+
+struct ApiPass {
+    bool ok = false;
+    int status = 0;
+    std::string body, contentType, provider, model, error;
+};
+
+// Rewrites the model field for one candidate; drops "auto"/empty so the provider picks.
+json bodyForCandidate(json b, const std::string& model) {
+    if (b.contains("model") && (!b["model"].is_string() || b["model"].get<std::string>().empty() ||
+                                b["model"].get<std::string>() == "auto"))
+        b.erase("model");
+    if (!model.empty() && model != "auto") b["model"] = model;
+    return b;
+}
+
+// Chat requests that carry tools or non-text content must reach the provider intact,
+// so they bypass aggregation (web search, message flattening) and pass through raw.
+bool needsRawPassthrough(const json& in) {
+    if (in.contains("tools") && in["tools"].is_array() && !in["tools"].empty()) return true;
+    if (in.contains("functions") && in["functions"].is_array() && !in["functions"].empty()) return true;
+    if (in.contains("tool_choice")) return true;
+    return bodyHasImages(in);
+}
+
+// Ordered, deduped candidates for chat, health-sorted, with vision models fronted
+// for image-bearing requests when the setting is on.
+std::vector<Candidate> chatCandidates(AppState& st, const ApiRoute& route, const json& in, const Settings& S) {
+    auto cands = resolveCandidates(st, route.chain, route.forcedProvider, route.forcedModel);
+    if (route.forcedProvider.empty() && S.visionFallback && bodyHasImages(in)) {
+        std::vector<Candidate> merged = supportedPicks(st, visionPicks());
+        for (auto& c : cands) {
+            bool dup = false;
+            for (auto& m : merged)
+                if (m.provider == c.provider) { dup = true; break; }
+            if (!dup) merged.push_back(c);
+        }
+        cands = std::move(merged);
+    }
+    orderByHealth(st, cands);
+    return cands;
+}
+
+// Posts the body to <provider base><suffix> along the candidate list until one answers 2xx.
+ApiPass passThroughCands(AppState& st, const std::string& suffix, json body,
+                         const std::vector<Candidate>& cands, const std::string& kind) {
+    ApiPass out;
+    std::string errs;
+    for (auto& c : cands) {
+        Provider p;
+        if (!findAnyProvider(st, c.provider, p) || p.api != "openai") continue;
+        ProviderCfg cfg = providerCfg(st, p.id);
+        if (cfg.key.empty() && !p.keyless) continue;
+        std::string berr;
+        std::string base = providerBase(p, cfg, berr);
+        if (base.empty()) {
+            errs += c.provider + ": " + berr + "; ";
+            continue;
+        }
+        HttpReq r;
+        r.method = "POST";
+        r.url = base + suffix;
+        r.headers.push_back({"Content-Type", "application/json"});
+        applyAuth(r, p, cfg);
+        r.body = bodyForCandidate(body, c.model).dump();
+        r.receiveTimeoutMs = 180000;
+        int64_t t0 = nowMs();
+        HttpResp hr = httpRequest(r);
+        bool ok = hr.status >= 200 && hr.status < 300;
+        recordStat(st, p.id, ok, (int)(nowMs() - t0), ok ? "" : extractApiError(hr.body));
+        UsageEvent ev;
+        ev.ts = nowMs();
+        ev.kind = kind;
+        ev.provider = p.id;
+        ev.model = c.model;
+        ev.status = hr.status;
+        ev.latencyMs = (int)(nowMs() - t0);
+        ev.error = ok ? "" : extractApiError(hr.body);
+        ev.inTokens = estTokens(r.body);
+        ev.outTokens = ok ? estTokens(hr.body) : 0;
+        recordUsage(st, ev);
+        if (ok) {
+            out.ok = true;
+            out.status = hr.status;
+            out.body = hr.body;
+            out.contentType = hr.headers.count("content-type") ? hr.headers.at("content-type") : "application/json";
+            out.provider = p.id;
+            out.model = c.model;
+            return out;
+        }
+        errs += c.provider + (c.model.empty() ? "" : "/" + c.model) + " HTTP " + std::to_string(hr.status) + ": " +
+                extractApiError(hr.body) + "; ";
+    }
+    out.error = errs.empty() ? "no provider with a saved key supports this endpoint" : trim(errs);
+    return out;
+}
+
+ApiPass passThrough(AppState& st, const std::string& suffix, json body,
+                    const std::string& forcedProvider, const std::string& forcedModel) {
+    std::vector<std::string> chain;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        chain = st.settings.chain;
+    }
+    auto cands = resolveCandidates(st, chain, forcedProvider, forcedModel);
+    orderByHealth(st, cands);
+    return passThroughCands(st, suffix, body, cands, "api");
+}
+
+// Streams an upstream OpenAI-compatible SSE response straight through to the client,
+// failing over between candidates before the first byte commits.
+bool streamPassthrough(AppState& st, const std::vector<Candidate>& cands, json body,
+                       HttpResponse& resp, ChatRun& run, bool& sseOut) {
+    std::string errs;
+    bool downStarted = false;
+    bool clientGone = false;
+    int64_t startMs = nowMs();
+    for (auto& c : cands) {
+        if (clientGone) break;
+        Provider prov;
+        if (!findAnyProvider(st, c.provider, prov) || prov.api != "openai") continue;
+        ProviderCfg cfg = providerCfg(st, c.provider);
+        if (cfg.key.empty() && !prov.keyless) continue;
+        std::string berr;
+        std::string base = providerBase(prov, cfg, berr);
+        if (base.empty()) {
+            errs += c.provider + ": " + berr + "; ";
+            continue;
+        }
+        HttpReq r;
+        r.method = "POST";
+        r.url = base + "/chat/completions";
+        r.headers.push_back({"Content-Type", "application/json"});
+        r.headers.push_back({"Accept", "text/event-stream"});
+        applyAuth(r, prov, cfg);
+        r.body = bodyForCandidate(body, c.model).dump();
+        r.receiveTimeoutMs = 180000;
+        bool committed = false;
+        int64_t t0 = nowMs();
+        auto onStart = [&](int status, const std::map<std::string, std::string>& headers) -> bool {
+            if (status >= 200 && status < 300) {
+                if (!downStarted) {
+                    std::string ct = "text/event-stream; charset=utf-8";
+                    auto it = headers.find("content-type");
+                    if (it != headers.end() && it->second.find("application/json") != std::string::npos) {
+                        ct = it->second;
+                        sseOut = false;
+                    } else {
+                        sseOut = true;
+                    }
+                    resp.beginStream(200, ct);
+                    downStarted = true;
+                }
+                committed = true;
+            }
+            return true;
+        };
+        auto onData = [&](const char* d, size_t n) -> bool {
+            if (!committed) return true;
+            if (!resp.writeRaw(std::string(d, n))) {
+                clientGone = true;
+                return false;
+            }
+            return true;
+        };
+        HttpResp hr = httpRequestStream(r, onData, onStart);
+        if (committed) {
+            bool ok = hr.status >= 200 && hr.status < 300 && hr.error.empty() && !hr.aborted && !clientGone;
+            recordStat(st, prov.id, ok, (int)(nowMs() - t0),
+                       ok ? "" : (hr.error.empty() ? "stream interrupted" : hr.error));
+            if (ok) {
+                run.ok = true;
+                run.provider = prov.id;
+                run.model = c.model;
+                run.text = hr.body;
+                UsageEvent ev;
+                ev.ts = nowMs();
+                ev.kind = "chat";
+                ev.provider = prov.id;
+                ev.model = c.model;
+                ev.status = 200;
+                ev.latencyMs = (int)(nowMs() - startMs);
+                ev.outTokens = estTokens(hr.body);
+                recordUsage(st, ev);
+                return true;
+            }
+            if (clientGone) break;
+            // Bytes already reached the client: separate the dangling frame, splice the next candidate.
+            resp.writeRaw("\n\n: xree failover\n\n");
+            errs += c.provider + ": mid-stream " + (hr.error.empty() ? std::string("interrupted") : hr.error) + "; ";
+            continue;
+        }
+        recordStat(st, prov.id, false, (int)(nowMs() - t0), extractApiError(hr.body));
+        errs += c.provider + " HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body) + "; ";
+    }
+    run.error = errs.empty() ? "no provider with a saved key supports this endpoint" : trim(errs);
+    UsageEvent ev;
+    ev.ts = nowMs();
+    ev.kind = "chat";
+    ev.status = 502;
+    ev.latencyMs = (int)(nowMs() - startMs);
+    ev.error = run.error;
+    recordUsage(st, ev);
+    return false;
+}
+
 void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     auto msgs = parseMessages(in.value("messages", json::array()));
@@ -1339,6 +1672,43 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
     ApiRoute route = resolveApiModel(st, modelRequested);
     std::string id = "chatcmpl-" + hexId(24);
     int64_t created = nowMs() / 1000;
+
+    if (needsRawPassthrough(in)) {
+        auto cands = chatCandidates(st, route, in, S);
+        if (cands.empty()) {
+            resp.sendJson(502, errBody("no routes available — enable a provider or set a chain").dump());
+            return;
+        }
+        if (!stream) {
+            ApiPass r = passThroughCands(st, "/chat/completions", in, cands, "chat");
+            if (!r.ok) {
+                resp.sendJson(502, errBody(r.error).dump());
+                return;
+            }
+            try {
+                json out = json::parse(r.body);
+                out["xree_route"] = json{{"provider", r.provider}, {"model", r.model}};
+                resp.sendJson(200, out.dump());
+            } catch (...) {
+                resp.sendJson(502, errBody("provider returned a non-JSON completion").dump());
+            }
+            return;
+        }
+        ChatRun run;
+        bool sse = true;
+        bool ok = streamPassthrough(st, cands, in, resp, run, sse);
+        if (!ok && resp.started()) {
+            resp.writeRaw("data: " + errBody(run.error).dump() + "\n\n");
+            if (sse) resp.writeRaw("data: [DONE]\n\n");
+            resp.end();
+        } else if (!ok) {
+            resp.sendJson(502, errBody(run.error).dump());
+        } else {
+            if (sse) resp.writeRaw("data: [DONE]\n\n");
+            resp.end();
+        }
+        return;
+    }
 
     if (!stream) {
         std::string text;
@@ -1392,6 +1762,311 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
     resp.end();
 }
 
+// ---------- Anthropic <-> OpenAI translation (tools + vision) ----------
+
+json anthropicToOpenAI(const json& in) {
+    json msgs = json::array();
+    if (in.contains("system")) {
+        std::string sys = contentToString(in["system"]);
+        if (!sys.empty()) msgs.push_back(json{{"role", "system"}, {"content", sys}});
+    }
+    auto mapContent = [](const json& content, json& textOut, json& oaiParts, json& toolCalls,
+                         json& toolMsgs) {
+        if (content.is_string()) {
+            textOut = content;
+            return;
+        }
+        if (!content.is_array()) return;
+        for (auto& b : content) {
+            if (!b.is_object()) continue;
+            std::string t = b.value("type", "");
+            if (t == "text") {
+                if (textOut.is_null()) textOut = "";
+                textOut = textOut.get<std::string>() + b.value("text", "");
+            } else if (t == "image") {
+                json src = b.value("source", json::object());
+                if (src.value("type", "") == "base64") {
+                    std::string url = "data:" + src.value("media_type", "image/png") + ";base64," +
+                                      src.value("data", "");
+                    oaiParts.push_back(json{{"type", "image_url"}, {"image_url", json{{"url", url}}}});
+                } else if (src.value("type", "") == "url") {
+                    oaiParts.push_back(json{{"type", "image_url"}, {"image_url", json{{"url", src.value("url", "")}}}});
+                }
+            } else if (t == "tool_use") {
+                toolCalls.push_back(json{{"id", b.value("id", "")},
+                                         {"type", "function"},
+                                         {"function", json{{"name", b.value("name", "")},
+                                                           {"arguments", b.value("input", json::object()).dump()}}}});
+            } else if (t == "tool_result") {
+                std::string c = b.contains("content") ? contentToString(b["content"]) : "";
+                toolMsgs.push_back(json{{"role", "tool"},
+                                        {"tool_call_id", b.value("tool_use_id", "")},
+                                        {"content", c}});
+            }
+        }
+    };
+    for (auto& m : in.value("messages", json::array())) {
+        if (!m.is_object()) continue;
+        std::string role = m.value("role", "user");
+        json text = nullptr, parts = json::array(), calls = json::array(), tools = json::array();
+        mapContent(m.value("content", json(nullptr)), text, parts, calls, tools);
+        for (auto& tm : tools) msgs.push_back(tm);
+        json omsg = json{{"role", role}};
+        if (!parts.empty()) {
+            if (text.is_string() && !text.get<std::string>().empty())
+                parts.insert(parts.begin(), json{{"type", "text"}, {"text", text.get<std::string>()}});
+            omsg["content"] = parts;
+        } else if (text.is_string()) {
+            omsg["content"] = text;
+        } else {
+            omsg["content"] = "";
+        }
+        if (!calls.empty()) omsg["tool_calls"] = calls;
+        msgs.push_back(omsg);
+    }
+    json out = json{{"messages", msgs}, {"stream", in.value("stream", false)}};
+    if (in.contains("model")) {
+        std::string model = in.value("model", std::string("auto"));
+        if (model != "auto") out["model"] = model;
+    }
+    if (in.contains("max_tokens")) out["max_tokens"] = in["max_tokens"];
+    if (in.contains("temperature")) out["temperature"] = in["temperature"];
+    if (in.contains("top_p")) out["top_p"] = in["top_p"];
+    if (in.contains("stop_sequences")) out["stop"] = in["stop_sequences"];
+    if (in.contains("tools") && in["tools"].is_array()) {
+        json tools = json::array();
+        for (auto& t : in["tools"]) {
+            if (!t.is_object()) continue;
+            tools.push_back(json{{"type", "function"},
+                                 {"function", json{{"name", t.value("name", "")},
+                                                   {"description", t.value("description", "")},
+                                                   {"parameters", t.value("input_schema", json{{"type", "object"}})}}}});
+        }
+        out["tools"] = tools;
+    }
+    if (in.contains("tool_choice")) {
+        json tc = in["tool_choice"];
+        std::string type = tc.value("type", "");
+        if (type == "any")
+            out["tool_choice"] = "required";
+        else if (type == "tool")
+            out["tool_choice"] = json{{"type", "function"}, {"function", json{{"name", tc.value("name", "")}}}};
+        else
+            out["tool_choice"] = "auto";
+    }
+    return out;
+}
+
+std::string mapFinishReason(const std::string& fr) {
+    if (fr == "tool_calls" || fr == "function_call") return "tool_use";
+    if (fr == "length") return "max_tokens";
+    if (fr == "content_filter") return "end_turn";
+    return "end_turn";
+}
+
+json openAIToAnthropic(const json& o, const std::string& id, const std::string& model) {
+    json content = json::array();
+    std::string finish = "stop";
+    if (o.contains("choices") && o["choices"].is_array() && !o["choices"].empty()) {
+        auto& ch = o["choices"][0];
+        auto& msg = ch["message"];
+        std::string text = contentToString(msg.value("content", json("")));
+        if (!text.empty()) content.push_back(json{{"type", "text"}, {"text", text}});
+        if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
+            for (auto& tc : msg["tool_calls"]) {
+                std::string args = tc["function"].value("arguments", "{}");
+                json input;
+                try { input = json::parse(args); } catch (...) { input = json{{"_raw", args}}; }
+                content.push_back(json{{"type", "tool_use"},
+                                       {"id", tc.value("id", "")},
+                                       {"name", tc["function"].value("name", "")},
+                                       {"input", input}});
+            }
+        }
+        finish = ch.value("finish_reason", "stop");
+    }
+    int inTok = 0, outTok = 0;
+    if (o.contains("usage")) {
+        inTok = o["usage"].value("prompt_tokens", 0);
+        outTok = o["usage"].value("completion_tokens", 0);
+    }
+    return json{{"id", id},
+                {"type", "message"},
+                {"role", "assistant"},
+                {"model", model},
+                {"content", content},
+                {"stop_reason", mapFinishReason(finish)},
+                {"stop_sequence", nullptr},
+                {"usage", json{{"input_tokens", inTok}, {"output_tokens", outTok}}}};
+}
+
+struct AnthStreamState {
+    int nextBlock = 0;
+    int textBlock = -1;
+    std::map<int, int> toolBlock;
+    std::string stopReason = "end_turn";
+};
+
+void anthEvent(HttpResponse& resp, const std::string& ev, const json& data) {
+    resp.writeRaw("event: " + ev + "\ndata: " + data.dump() + "\n\n");
+}
+
+void anthFeedChunk(AnthStreamState& S, HttpResponse& resp, const json& chunk) {
+    if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) return;
+    auto& ch = chunk["choices"][0];
+    std::string fr = ch.value("finish_reason", "");
+    if (!fr.empty()) S.stopReason = mapFinishReason(fr);
+    if (!ch.contains("delta") || !ch["delta"].is_object()) return;
+    auto& d = ch["delta"];
+    if (d.contains("content") && d["content"].is_string()) {
+        std::string t = d["content"].get<std::string>();
+        if (!t.empty()) {
+            if (S.textBlock < 0) {
+                S.textBlock = S.nextBlock++;
+                anthEvent(resp, "content_block_start", json{{"type", "content_block_start"},
+                                                            {"index", S.textBlock},
+                                                            {"content_block", json{{"type", "text"}, {"text", ""}}}});
+            }
+            anthEvent(resp, "content_block_delta", json{{"type", "content_block_delta"},
+                                                        {"index", S.textBlock},
+                                                        {"delta", json{{"type", "text_delta"}, {"text", t}}}});
+        }
+    }
+    if (d.contains("tool_calls") && d["tool_calls"].is_array()) {
+        for (auto& tc : d["tool_calls"]) {
+            int oi = tc.value("index", 0);
+            if (!S.toolBlock.count(oi)) {
+                S.toolBlock[oi] = S.nextBlock++;
+                std::string id = tc.value("id", "call_" + std::to_string(oi));
+                std::string name = tc.contains("function") ? tc["function"].value("name", "") : "";
+                anthEvent(resp, "content_block_start", json{{"type", "content_block_start"},
+                                                            {"index", S.toolBlock[oi]},
+                                                            {"content_block", json{{"type", "tool_use"},
+                                                                                   {"id", id},
+                                                                                   {"name", name},
+                                                                                   {"input", json::object()}}}});
+            }
+            if (tc.contains("function") && tc["function"].contains("arguments")) {
+                std::string args = tc["function"]["arguments"].is_string()
+                                       ? tc["function"]["arguments"].get<std::string>()
+                                       : tc["function"]["arguments"].dump();
+                if (!args.empty())
+                    anthEvent(resp, "content_block_delta",
+                              json{{"type", "content_block_delta"},
+                                   {"index", S.toolBlock[oi]},
+                                   {"delta", json{{"type", "input_json_delta"}, {"partial_json", args}}}});
+            }
+        }
+    }
+}
+
+void anthFinish(AnthStreamState& S, HttpResponse& resp, bool ok) {
+    if (!ok) {
+        anthEvent(resp, "error", json{{"type", "error"}, {"error", json{{"type", "api_error"}, {"message", "upstream stream failed"}}}});
+        return;
+    }
+    if (S.textBlock >= 0)
+        anthEvent(resp, "content_block_stop", json{{"type", "content_block_stop"}, {"index", S.textBlock}});
+    for (auto& kv : S.toolBlock)
+        anthEvent(resp, "content_block_stop", json{{"type", "content_block_stop"}, {"index", kv.second}});
+    anthEvent(resp, "message_delta",
+              json{{"type", "message_delta"},
+                   {"delta", json{{"stop_reason", S.stopReason}, {"stop_sequence", nullptr}}},
+                   {"usage", json{{"output_tokens", 0}}}});
+    anthEvent(resp, "message_stop", json{{"type", "message_stop"}});
+}
+
+// Relays upstream OpenAI SSE through the Anthropic event translator, failing over
+// before the first committed byte.
+bool anthropicStreamPassthrough(AppState& st, const std::vector<Candidate>& cands, json oaiBody,
+                                HttpResponse& resp, const std::string& id, const std::string& model,
+                                std::string& error) {
+    std::string errs;
+    bool downStarted = false;
+    for (auto& c : cands) {
+        Provider prov;
+        if (!findAnyProvider(st, c.provider, prov) || prov.api != "openai") continue;
+        ProviderCfg cfg = providerCfg(st, c.provider);
+        if (cfg.key.empty() && !prov.keyless) continue;
+        std::string berr;
+        std::string base = providerBase(prov, cfg, berr);
+        if (base.empty()) { errs += c.provider + ": " + berr + "; "; continue; }
+        HttpReq r;
+        r.method = "POST";
+        r.url = base + "/chat/completions";
+        r.headers.push_back({"Content-Type", "application/json"});
+        r.headers.push_back({"Accept", "text/event-stream"});
+        applyAuth(r, prov, cfg);
+        r.body = bodyForCandidate(oaiBody, c.model).dump();
+        r.receiveTimeoutMs = 180000;
+        bool committed = false;
+        int64_t t0 = nowMs();
+        std::string lineBuf;
+        AnthStreamState SS;
+        auto onStart = [&](int status, const std::map<std::string, std::string>&) -> bool {
+            if (status >= 200 && status < 300) {
+                if (!downStarted) {
+                    resp.beginStream(200, "text/event-stream; charset=utf-8");
+                    anthEvent(resp, "message_start",
+                              json{{"type", "message_start"},
+                                   {"message", json{{"id", id},
+                                                    {"type", "message"},
+                                                    {"role", "assistant"},
+                                                    {"model", model},
+                                                    {"content", json::array()},
+                                                    {"stop_reason", nullptr},
+                                                    {"stop_sequence", nullptr},
+                                                    {"usage", json{{"input_tokens", 0}, {"output_tokens", 0}}}}}});
+                    downStarted = true;
+                }
+                committed = true;
+            }
+            return true;
+        };
+        auto onData = [&](const char* data, size_t n) -> bool {
+            if (!committed) return true;
+            lineBuf.append(data, n);
+            size_t pos;
+            while ((pos = lineBuf.find("\n\n")) != std::string::npos) {
+                std::string frame = lineBuf.substr(0, pos);
+                lineBuf.erase(0, pos + 2);
+                size_t dpos = frame.find("data:");
+                if (dpos == std::string::npos) continue;
+                std::string payload = trim(frame.substr(dpos + 5));
+                if (payload.empty() || payload == "[DONE]") continue;
+                try {
+                    anthFeedChunk(SS, resp, json::parse(payload));
+                } catch (...) {
+                }
+            }
+            return true;
+        };
+        HttpResp hr = httpRequestStream(r, onData, onStart);
+        if (committed) {
+            bool ok = hr.status >= 200 && hr.status < 300 && hr.error.empty() && !hr.aborted;
+            recordStat(st, prov.id, ok, (int)(nowMs() - t0), ok ? "" : (hr.error.empty() ? "stream interrupted" : hr.error));
+            anthFinish(SS, resp, ok);
+            if (ok) {
+                UsageEvent ev;
+                ev.ts = nowMs();
+                ev.kind = "chat";
+                ev.provider = prov.id;
+                ev.model = c.model;
+                ev.status = 200;
+                recordUsage(st, ev);
+                return true;
+            }
+            errs += c.provider + ": mid-stream " + (hr.error.empty() ? std::string("interrupted") : hr.error) + "; ";
+            error = trim(errs);
+            return false;
+        }
+        recordStat(st, prov.id, false, (int)(nowMs() - t0), extractApiError(hr.body));
+        errs += c.provider + " HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body) + "; ";
+    }
+    error = errs.empty() ? "no provider with a saved key supports this endpoint" : trim(errs);
+    return false;
+}
+
 void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     auto msgs = parseMessages(in.value("messages", json::array()));
@@ -1417,6 +2092,35 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
     ApiRoute route = resolveApiModel(st, modelRequested);
     std::string id = "msg_" + hexId(24);
     int pt = estTokens(req.body);
+
+    if (needsRawPassthrough(in)) {
+        json oai = anthropicToOpenAI(in);
+        auto cands = chatCandidates(st, route, in, S);
+        if (cands.empty()) {
+            resp.sendJson(502, json{{"type", "error"}, {"error", json{{"type", "api_error"}, {"message", "no routes available"}}}}.dump());
+            return;
+        }
+        if (!stream) {
+            ApiPass r = passThroughCands(st, "/chat/completions", oai, cands, "chat");
+            if (!r.ok) {
+                resp.sendJson(502, json{{"type", "error"}, {"error", json{{"type", "api_error"}, {"message", r.error}}}}.dump());
+                return;
+            }
+            try {
+                resp.sendJson(200, openAIToAnthropic(json::parse(r.body), id, modelRequested).dump());
+            } catch (...) {
+                resp.sendJson(502, json{{"type", "error"}, {"error", json{{"type", "api_error"}, {"message", "provider returned a non-JSON completion"}}}}.dump());
+            }
+            return;
+        }
+        std::string err;
+        bool ok = anthropicStreamPassthrough(st, cands, oai, resp, id, modelRequested, err);
+        if (!ok && !resp.started())
+            resp.sendJson(502, json{{"type", "error"}, {"error", json{{"type", "api_error"}, {"message", err}}}}.dump());
+        else
+            resp.end();
+        return;
+    }
 
     if (!stream) {
         std::string text;
@@ -1479,60 +2183,6 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
     resp.end();
 }
 
-struct ApiPass {
-    bool ok = false;
-    int status = 0;
-    std::string body, contentType, provider, model, error;
-};
-
-// Posts the body to <provider base><suffix> along the chain until one answers 2xx.
-ApiPass passThrough(AppState& st, const std::string& suffix, json body,
-                    const std::string& forcedProvider, const std::string& forcedModel) {
-    ApiPass out;
-    std::vector<std::string> chain;
-    {
-        std::lock_guard<std::mutex> lk(st.mtx);
-        chain = st.settings.chain;
-    }
-    auto cands = resolveCandidates(st, chain, forcedProvider, forcedModel);
-    std::string errs;
-    for (auto& c : cands) {
-        Provider p;
-        if (!findAnyProvider(st, c.provider, p) || p.api != "openai") continue;
-        ProviderCfg cfg = providerCfg(st, p.id);
-        if (cfg.key.empty() && !p.keyless) continue;
-        std::string berr;
-        std::string base = providerBase(p, cfg, berr);
-        if (base.empty()) {
-            errs += c.provider + ": " + berr + "; ";
-            continue;
-        }
-        json b = body;
-        if (b.contains("model") && (!b["model"].is_string() || b["model"].get<std::string>() == "auto")) b.erase("model");
-        if (!c.model.empty() && c.model != "auto") b["model"] = c.model;
-        HttpReq r;
-        r.method = "POST";
-        r.url = base + suffix;
-        r.headers.push_back({"Content-Type", "application/json"});
-        applyAuth(r, p, cfg);
-        r.body = b.dump();
-        r.receiveTimeoutMs = 180000;
-        HttpResp hr = httpRequest(r);
-        if (hr.status >= 200 && hr.status < 300) {
-            out.ok = true;
-            out.status = hr.status;
-            out.body = hr.body;
-            out.contentType = hr.headers.count("content-type") ? hr.headers.at("content-type") : "application/json";
-            out.provider = p.id;
-            out.model = c.model;
-            return out;
-        }
-        errs += c.provider + " HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body) + "; ";
-    }
-    out.error = errs.empty() ? "no provider with a saved key supports this endpoint" : trim(errs);
-    return out;
-}
-
 void handleEmbeddings(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     if (!in.contains("input")) {
@@ -1541,7 +2191,20 @@ void handleEmbeddings(AppState& st, const HttpRequest& req, HttpResponse& resp) 
     }
     std::string modelIn = in.value("model", std::string(""));
     ApiRoute route = resolveApiModel(st, modelIn);
-    ApiPass r = passThrough(st, "/embeddings", in, route.forcedProvider, route.forcedModel);
+    std::vector<Candidate> cands = resolveCandidates(st, route.chain, route.forcedProvider, route.forcedModel);
+    if (route.forcedProvider.empty() && (modelIn.empty() || modelIn == "auto")) {
+        // Front known embedding-capable models so text-only chat providers aren't tried first.
+        std::vector<Candidate> merged = supportedPicks(st, embeddingPicks());
+        for (auto& c : cands) {
+            bool dup = false;
+            for (auto& m : merged)
+                if (m.provider == c.provider) { dup = true; break; }
+            if (!dup) merged.push_back(c);
+        }
+        cands = std::move(merged);
+    }
+    orderByHealth(st, cands);
+    ApiPass r = passThroughCands(st, "/embeddings", in, cands, "embeddings");
     if (!r.ok) {
         resp.sendJson(502, errBody("embeddings: " + r.error).dump());
         return;
@@ -1615,12 +2278,29 @@ void handleImagesGenerations(AppState& st, const HttpRequest& req, HttpResponse&
         r.receiveTimeoutMs = 180000;
         HttpResp hr = httpRequest(r);
         if (hr.status != 200 || hr.body.empty()) {
-            resp.sendJson(502, errBody("image generation failed via pollinations: HTTP " + std::to_string(hr.status) + " " +
-                                       extractApiError(hr.body) + (hr.error.empty() ? "" : " " + hr.error))
-                                       .dump());
+            std::string err = "image generation failed via pollinations: HTTP " + std::to_string(hr.status) + " " +
+                              extractApiError(hr.body) + (hr.error.empty() ? "" : " " + hr.error);
+            UsageEvent ev;
+            ev.ts = nowMs();
+            ev.kind = "image";
+            ev.provider = "pollinations";
+            ev.model = model;
+            ev.status = hr.status;
+            ev.error = err;
+            recordUsage(st, ev);
+            resp.sendJson(502, errBody(err).dump());
             return;
         }
         data.push_back(json{{"b64_json", base64Encode(hr.body)}, {"revised_prompt", prompt}});
+    }
+    {
+        UsageEvent ev;
+        ev.ts = nowMs();
+        ev.kind = "image";
+        ev.provider = "pollinations";
+        ev.model = model;
+        ev.status = 200;
+        recordUsage(st, ev);
     }
     resp.sendJson(200, json{{"created", nowMs() / 1000},
                             {"data", data},
@@ -1732,10 +2412,25 @@ void handleAudioSpeech(AppState& st, const HttpRequest& req, HttpResponse& resp)
             std::string err = "keyless TTS failed: HTTP " + std::to_string(hr.status);
             if (!spErr.empty()) err += " (" + spErr + ")";
             err += " — save a Speechify key in Manage, or pin a provider with model 'provider:model'";
+            UsageEvent ev;
+            ev.ts = nowMs();
+            ev.kind = "audio";
+            ev.provider = "google-tts";
+            ev.status = hr.status;
+            ev.error = err;
+            recordUsage(st, ev);
             resp.sendJson(502, errBody(err).dump());
             return;
         }
         mp3 += hr.body;
+    }
+    {
+        UsageEvent ev;
+        ev.ts = nowMs();
+        ev.kind = "audio";
+        ev.provider = "google-tts";
+        ev.status = 200;
+        recordUsage(st, ev);
     }
     resp.send(200, "audio/mpeg", mp3);
 }
@@ -1815,6 +2510,84 @@ void apiRoutesImpl(AppState& st, const HttpRequest& req, HttpResponse& resp) {
 
 // ---------- public API ----------
 
+void recordStat(AppState& st, const std::string& provider, bool ok, int latencyMs, const std::string& error) {
+    if (provider.empty()) return;
+    std::lock_guard<std::mutex> lk(st.statMtx);
+    auto& s = st.stats[provider];
+    if (ok) {
+        s.ok++;
+        s.consecFail = 0;
+        s.emaMs = s.emaMs <= 0 ? latencyMs : s.emaMs * 0.7 + latencyMs * 0.3;
+    } else {
+        s.fail++;
+        s.consecFail++;
+        s.lastFailAt = nowMs();
+        s.lastError = error.size() > 240 ? error.substr(0, 240) : error;
+    }
+}
+
+void recordUsage(AppState& st, const UsageEvent& ev) {
+    std::lock_guard<std::mutex> lk(st.usageMtx);
+    std::string day = nowDay();
+    if (st.usageDay != day) {
+        st.usageDay = day;
+        st.usageToday.clear();
+    }
+    st.usage.push_front(ev);
+    while (st.usage.size() > 200) st.usage.pop_back();
+    if (ev.status >= 200 && ev.status < 300 && !ev.provider.empty()) st.usageToday[ev.provider] += 1;
+    usageSaveLocked(st);
+}
+
+// true when a > b, comparing dotted numeric components (leading "v" ignored).
+static bool versionNewer(const std::string& a, const std::string& b) {
+    auto parse = [](std::string v) {
+        if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.erase(0, 1);
+        std::vector<int> out;
+        size_t i = 0;
+        while (i < v.size() && out.size() < 3) {
+            size_t dot = v.find('.', i);
+            std::string part = v.substr(i, dot == std::string::npos ? std::string::npos : dot - i);
+            size_t dash = part.find('-');
+            if (dash != std::string::npos) part = part.substr(0, dash);
+            try {
+                out.push_back(std::stoi(part));
+            } catch (...) {
+                out.push_back(0);
+            }
+            if (dot == std::string::npos) break;
+            i = dot + 1;
+        }
+        while (out.size() < 3) out.push_back(0);
+        return out;
+    };
+    return parse(a) > parse(b);
+}
+
+void checkForUpdate(AppState& st) {
+    HttpReq r;
+    r.method = "GET";
+    r.url = "https://api.github.com/repos/rfhwef/XreeAI/releases/latest";
+    r.headers.push_back({"User-Agent", std::string("XreeAI/") + XREE_VERSION});
+    r.headers.push_back({"Accept", "application/vnd.github+json"});
+    r.receiveTimeoutMs = 15000;
+    HttpResp hr = httpRequest(r);
+    if (hr.status != 200) return;
+    try {
+        json j = json::parse(hr.body);
+        std::string tag = j.value("tag_name", std::string(""));
+        std::string url = j.value("html_url", std::string(""));
+        if (tag.empty()) return;
+        if (versionNewer(tag, XREE_VERSION)) {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            st.updateTag = tag;
+            st.updateUrl = url;
+        }
+    } catch (...) {
+    }
+}
+
+
 ProviderCfg providerCfg(AppState& st, const std::string& id) {
     std::lock_guard<std::mutex> lk(st.mtx);
     auto it = st.providers.find(id);
@@ -1831,6 +2604,12 @@ json appStateJson(AppState& st) {
             auto it = st.providers.find(p.id);
             if (it != st.providers.end()) cfg = it->second;
         }
+        ProviderStat stt;
+        {
+            std::lock_guard<std::mutex> lk(st.statMtx);
+            auto it = st.stats.find(p.id);
+            if (it != st.stats.end()) stt = it->second;
+        }
         bool custom = p.id.rfind("custom-", 0) == 0;
         json pj = {{"id", p.id},       {"name", p.name},         {"kind", p.kind},
                    {"base", p.base},   {"auth", p.auth},         {"keysUrl", p.keysUrl},
@@ -1840,10 +2619,20 @@ json appStateJson(AppState& st) {
                    {"keyHint", cfg.key.size() > 8 ? cfg.key.substr(0, 4) + "…" + cfg.key.substr(cfg.key.size() - 4)
                                                   : (cfg.key.empty() ? "" : "set")},
                    {"baseOverride", cfg.base},
-                   {"extra", cfg.extra}};
+                   {"extra", cfg.extra},
+                   {"health", json{{"ok", stt.ok},
+                                   {"fail", stt.fail},
+                                   {"emaMs", (int)stt.emaMs},
+                                   {"consecFail", stt.consecFail},
+                                   {"lastError", stt.lastError}}}};
         providers.push_back(pj);
     }
     json settings = settingsJson(S);
+    json upd = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (!st.updateTag.empty()) upd = json{{"latest", st.updateTag}, {"url", st.updateUrl}};
+    }
     json state = {{"app", "XreeAI"},
                   {"version", XREE_VERSION},
                   {"uiPort", st.uiPort},
@@ -1851,6 +2640,7 @@ json appStateJson(AppState& st) {
                   {"apiRunning", st.apiServer.running()},
                   {"settings", settings},
                   {"chain", S.chain},
+                  {"update", upd},
                   {"providers", providers}};
     return state;
 }
@@ -1862,8 +2652,8 @@ void appInit(AppState& st, const std::string& dataDir) {
     for (auto& p : providerRegistry()) st.providers[p.id] = ProviderCfg{};
 
     std::string raw = readFile(st.configPath);
-    if (raw.empty()) return;
-    try {
+    if (!raw.empty()) {
+        try {
         json j = json::parse(raw);
         if (j.contains("settings") && j["settings"].is_object()) {
             auto& s = j["settings"];
@@ -1887,12 +2677,22 @@ void appInit(AppState& st, const std::string& dataDir) {
             if (s.contains("apiHost") && s["apiHost"].is_string()) S.apiHost = s["apiHost"].get<std::string>() == "0.0.0.0" ? "0.0.0.0" : "127.0.0.1";
             if (s.contains("apiToken") && s["apiToken"].is_string()) S.apiToken = s["apiToken"].get<std::string>();
             if (s.contains("autoStartServer") && s["autoStartServer"].is_boolean()) S.autoStartServer = s["autoStartServer"].get<bool>();
+            if (s.contains("visionFallback") && s["visionFallback"].is_boolean()) S.visionFallback = s["visionFallback"].get<bool>();
+            if (s.contains("runAtLogin") && s["runAtLogin"].is_boolean()) S.runAtLogin = s["runAtLogin"].get<bool>();
         }
         if (j.contains("providers") && j["providers"].is_object()) {
             for (auto& [k, v] : j["providers"].items()) {
                 if (!v.is_object()) continue;
                 ProviderCfg cfg;
-                if (v.contains("key") && v["key"].is_string()) cfg.key = v["key"].get<std::string>();
+                if (v.contains("key") && v["key"].is_string()) {
+                    std::string k2 = v["key"].get<std::string>();
+                    if (k2.rfind("enc:", 0) == 0) {
+                        std::string plain = dpapiUnprotect(k2.substr(4));
+                        cfg.key = plain;  // decrypt failure (different user/machine) leaves it unset
+                    } else {
+                        cfg.key = k2;
+                    }
+                }
                 if (v.contains("base") && v["base"].is_string()) cfg.base = v["base"].get<std::string>();
                 if (v.contains("extra") && v["extra"].is_string()) cfg.extra = v["extra"].get<std::string>();
                 if (v.contains("enabled") && v["enabled"].is_boolean()) cfg.enabled = v["enabled"].get<bool>();
@@ -1918,6 +2718,39 @@ void appInit(AppState& st, const std::string& dataDir) {
         }
     } catch (...) {
     }
+    }
+
+    std::string usageRaw = readFile(pathJoin(dataDir, "usage.json"));
+    if (!usageRaw.empty()) {
+        try {
+            json u = json::parse(usageRaw);
+            std::lock_guard<std::mutex> lk(st.usageMtx);
+            st.usageDay = u.value("day", std::string(""));
+            if (u.contains("today") && u["today"].is_object())
+                for (auto& [k, v] : u["today"].items())
+                    if (v.is_number()) st.usageToday[k] = v.get<int>();
+            if (u.contains("events") && u["events"].is_array()) {
+                for (auto& e : u["events"]) {
+                    if (!e.is_object()) continue;
+                    UsageEvent ev;
+                    ev.ts = e.value("ts", (int64_t)0);
+                    ev.kind = e.value("kind", std::string(""));
+                    ev.provider = e.value("provider", std::string(""));
+                    ev.model = e.value("model", std::string(""));
+                    ev.error = e.value("error", std::string(""));
+                    ev.status = e.value("status", 0);
+                    ev.latencyMs = e.value("latencyMs", 0);
+                    ev.inTokens = e.value("inTok", 0);
+                    ev.outTokens = e.value("outTok", 0);
+                    st.usage.push_back(ev);
+                }
+                while (st.usage.size() > 200) st.usage.pop_back();
+            }
+        } catch (...) {
+        }
+    }
+    if (st.settings.runAtLogin) setRunAtLogin(true);
+    std::thread([&st] { checkForUpdate(st); }).detach();
 }
 
 void appSave(AppState& st) {
@@ -1930,7 +2763,12 @@ void appSave(AppState& st) {
         j["providers"] = json::object();
         for (auto& [id, cfg] : st.providers) {
             if (cfg.key.empty() && cfg.base.empty() && cfg.extra.empty() && !cfg.enabled) continue;
-            j["providers"][id] = json{{"key", cfg.key}, {"base", cfg.base}, {"extra", cfg.extra}, {"enabled", cfg.enabled}};
+            std::string storedKey = cfg.key;
+            if (!storedKey.empty()) {
+                std::string blob = dpapiProtect(storedKey);
+                if (!blob.empty()) storedKey = "enc:" + blob;
+            }
+            j["providers"][id] = json{{"key", storedKey}, {"base", cfg.base}, {"extra", cfg.extra}, {"enabled", cfg.enabled}};
         }
         j["customProviders"] = json::array();
         for (auto& p : st.customProviders)
@@ -2103,8 +2941,38 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
                                     .dump());
             return;
         }
-        if (path == "/api/keys/export" && req.method == "GET") {
-            resp.setHeader("Content-Disposition", "attachment; filename=\"xreeai-keys.json\"");
+        if (path == "/api/usage" && req.method == "GET") {
+            json events = json::array();
+            json today = json::object();
+            int total = 0, fails = 0;
+            long long latSum = 0;
+            {
+                std::lock_guard<std::mutex> lk(st.usageMtx);
+                for (auto& e : st.usage) {
+                    events.push_back(json{{"ts", e.ts},
+                                          {"kind", e.kind},
+                                          {"provider", e.provider},
+                                          {"model", e.model},
+                                          {"error", e.error},
+                                          {"status", e.status},
+                                          {"latencyMs", e.latencyMs},
+                                          {"inTok", e.inTokens},
+                                          {"outTok", e.outTokens}});
+                    total++;
+                    if (e.status < 200 || e.status >= 300) fails++;
+                    latSum += e.latencyMs;
+                }
+                today = st.usageToday;
+            }
+            resp.sendJson(200, json{{"events", events},
+                                    {"today", today},
+                                    {"totals", json{{"requests", total},
+                                                    {"failures", fails},
+                                                    {"avgMs", total ? (int)(latSum / total) : 0}}}}
+                                    .dump());
+            return;
+        }
+        if (path == "/api/keys/export" && req.method == "GET") {            resp.setHeader("Content-Disposition", "attachment; filename=\"xreeai-keys.json\"");
             resp.sendJson(200, exportKeys(st).dump(2));
             return;
         }

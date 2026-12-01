@@ -19,3 +19,7 @@ std::vector<std::string> splitLines(const std::string& s);
 std::string replaceAll(std::string s, const std::string& from, const std::string& to);
 int64_t nowMs();
 std::string nowIso();
+std::string nowDay();       // YYYY-MM-DD local
+std::string dpapiProtect(const std::string& plain);      // base64 blob, empty on failure
+std::string dpapiUnprotect(const std::string& b64);      // plaintext, empty on failure
+bool setRunAtLogin(bool enable);                          // HKCU Run key

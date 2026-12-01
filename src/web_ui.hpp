@@ -1,6 +1,6 @@
 #pragma once
 
-#define XREE_VERSION "1.2.0"
+#define XREE_VERSION "1.3.0"
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
 <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -227,6 +227,29 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
 .copy:hover{color:var(--text)}
 .warnline{font-size:12px;color:var(--warn);margin-top:10px}
 
+/* ---------- update bar ---------- */
+.update-bar{display:flex;align-items:center;gap:12px;padding:8px 22px;font-size:12.5px;background:linear-gradient(90deg,rgba(91,140,255,.14),rgba(180,91,255,.12));border-bottom:1px solid var(--line)}
+.update-bar a{color:#9db8ff;font-weight:600;text-decoration:none}
+.update-bar a:hover{text-decoration:underline}
+.update-bar button{margin-left:auto;background:none;border:0;color:var(--dim);font-size:18px;line-height:1;cursor:pointer}
+.update-bar button:hover{color:var(--text)}
+
+/* ---------- usage ---------- */
+.usg-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px}
+.usg-stat{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.usg-stat .n{font-size:24px;font-weight:650;letter-spacing:-.5px}
+.usg-stat .l{font-size:11px;color:var(--dim);margin-top:2px;text-transform:uppercase;letter-spacing:.6px}
+.usg-log{width:100%;border-collapse:collapse;font-size:12px}
+.usg-log th{text-align:left;color:var(--dim);font-weight:600;padding:6px 10px;border-bottom:1px solid var(--line);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
+.usg-log td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+.usg-log tr:last-child td{border-bottom:0}
+.usg-log .ok{color:var(--ok)}
+.usg-log .bad{color:#ff8f9a}
+.usg-log code{font:11px var(--mono);color:#b9c6dc}
+.health{font:10.5px var(--mono);color:var(--dim2);margin-left:2px}
+.health.ok{color:var(--ok)}
+.health.bad{color:#ff8f9a}
+
 /* ---------- toast ---------- */
 #toasts{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:100}
 .toast{background:var(--panel3);border:1px solid var(--line2);border-radius:10px;padding:10px 15px;font-size:12.5px;box-shadow:0 14px 34px -14px rgba(0,0,0,.85);animation:tin .18s ease;max-width:380px}
@@ -262,11 +285,17 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
     <button data-tab="chat" class="active">Chat</button>
     <button data-tab="manage">Manage</button>
     <button data-tab="server">Server</button>
+    <button data-tab="usage">Usage</button>
     <button data-tab="settings">Settings</button>
   </nav>
   <div class="spacer"></div>
   <div class="chip"><span class="dot" id="srvDot"></span><span id="srvChip">Server off</span></div>
 </header>
+<div id="updateBar" class="update-bar hidden">
+  <span id="updateText"></span>
+  <a id="updateLink" href="#" target="_blank" rel="noopener">Get it</a>
+  <button id="updateDismiss" title="Dismiss">&times;</button>
+</div>
 
 <main>
   <!-- ================= CHAT ================= -->
@@ -410,6 +439,28 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
     </div></div>
   </section>
 
+  <!-- ================= USAGE ================= -->
+  <section id="view-usage" class="view">
+    <div class="page"><div class="page-inner" style="max-width:1000px">
+      <div class="card">
+        <div class="row" style="margin-bottom:14px">
+          <div style="flex:1">
+            <div class="h2">Usage</div>
+            <div class="sub" style="margin:0">Requests handled by this instance across chat, embeddings, images and audio. Today's counts reset at local midnight.</div>
+          </div>
+          <button class="btn ghost sm" id="usageRefresh">Refresh</button>
+        </div>
+        <div class="usg-stats" id="usageStats"></div>
+        <div style="overflow-x:auto">
+          <table class="usg-log">
+            <thead><tr><th>Time</th><th>Kind</th><th>Provider</th><th>Model</th><th>Status</th><th>Latency</th><th>Tokens</th></tr></thead>
+            <tbody id="usageLog"></tbody>
+          </table>
+        </div>
+      </div>
+    </div></div>
+  </section>
+
   <!-- ================= SETTINGS ================= -->
   <section id="view-settings" class="view">
     <div class="page"><div class="page-inner" style="max-width:900px">
@@ -431,6 +482,12 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         <textarea id="setSystem" rows="4" placeholder="Optional system prompt prepended to every chat"></textarea>
         <label class="toggle" style="margin-top:14px">
           <input type="checkbox" id="setWeb"><span class="track"></span><span class="txt">Web search grounding on by default</span>
+        </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setVision"><span class="track"></span><span class="txt">Vision fallback — route image inputs to vision-capable models</span>
+        </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setLogin"><span class="track"></span><span class="txt">Launch XreeAI when I sign in to Windows</span>
         </label>
         <div class="row" style="margin-top:16px"><button class="btn" id="saveSettings">Save settings</button><span class="count" id="setMsg"></span></div>
       </div>
@@ -504,6 +561,9 @@ async function loadState() {
   $('#setTimeout').value = st.requestTimeoutMs;
   $('#setSystem').value = st.systemPrompt || '';
   $('#setWeb').checked = st.webSearch;
+  $('#setVision').checked = st.visionFallback !== false;
+  $('#setLogin').checked = !!st.runAtLogin;
+  renderUpdate();
   $('#srvPort').value = st.apiPort;
   $('#srvHost').value = st.apiHost || '127.0.0.1';
   $('#srvToken').value = st.apiToken || '';
@@ -519,7 +579,16 @@ async function loadState() {
   refreshModels();
   try { localStorage.setItem('xree.chain', JSON.stringify(st.chain || [])); } catch (e) {}
   const h = (location.hash || '').replace('#', '');
-  if (['chat', 'manage', 'server', 'settings'].includes(h)) activateTab(h);
+  if (['chat', 'manage', 'server', 'usage', 'settings'].includes(h)) activateTab(h);
+}
+
+function renderUpdate() {
+  const u = S.state && S.state.update;
+  const bar = $('#updateBar');
+  if (!u) { bar.classList.add('hidden'); return; }
+  $('#updateText').textContent = 'XreeAI ' + u.latest + ' is available — you are on v' + S.state.version + '.';
+  $('#updateLink').href = u.url;
+  bar.classList.remove('hidden');
 }
 
 /* ---------------- chat ---------------- */
@@ -858,6 +927,17 @@ $('#messages').addEventListener('click', async e => {
 });
 
 /* ---------------- manage ---------------- */
+function healthLabel(h) {
+  if (!h) return '';
+  const total = (h.ok || 0) + (h.fail || 0);
+  if (!total) return '';
+  const parts = [h.ok + ' ok', h.fail + ' fail'];
+  if (h.emaMs) parts.push(Math.round(h.emaMs) + 'ms');
+  let cls = h.consecFail >= 3 ? 'bad' : (h.consecFail > 0 ? '' : 'ok');
+  let title = (h.lastError || '') ;
+  return '<span class="health ' + cls + '" title="' + esc(title) + '">' + parts.join(' · ') + '</span>';
+}
+
 function renderProviders() {
   const list = $('#provList');
   const q = $('#provFilter').value.trim().toLowerCase();
@@ -891,6 +971,7 @@ function renderProviders() {
       '<div class="prow"><input class="pbase mono" spellcheck="false" placeholder="' + esc(p.base || 'base url — endpoint not preset') + '" value="' + esc(p.baseOverride || '') + '"></div>' +
       (hasTpl ? '<div class="prow"><input class="pextra" spellcheck="false" placeholder="Cloudflare account ID" value="' + esc(p.extra || '') + '"></div>' : '') +
       '<div class="pfoot"><button class="test">Test</button><span class="ptest"></span>' +
+        healthLabel(p.health) +
         (p.keysUrl ? '<a class="pkeys" href="' + esc(p.keysUrl) + '" target="_blank" rel="noopener">get key</a>' : '') +
       '</div>' +
       (p.note ? '<div class="note">' + esc(p.note) + '</div>' : '');
@@ -1051,7 +1132,9 @@ $('#saveSettings').addEventListener('click', async () => {
     requestTimeoutMs: +$('#setTimeout').value,
     systemPrompt: $('#setSystem').value,
     webSearch: $('#setWeb').checked,
-    searchProvider: $('#setSearchProv').value
+    searchProvider: $('#setSearchProv').value,
+    visionFallback: $('#setVision').checked,
+    runAtLogin: $('#setLogin').checked
   };
   const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
@@ -1194,12 +1277,46 @@ $('#snipTabs').addEventListener('click', e => {
 $('#srvPort').addEventListener('input', renderSnippet);
 $('#srvToken').addEventListener('input', renderSnippet);
 
+/* ---------------- usage ---------------- */
+async function renderUsage() {
+  let j;
+  try { j = await (await fetch('/api/usage')).json(); } catch (e) { return; }
+  const t = j.totals || {};
+  const todayCount = Object.values(j.today || {}).reduce((a, b) => a + b, 0);
+  const stats = [
+    ['Requests', t.requests || 0],
+    ['Failures', t.failures || 0],
+    ['Avg latency', t.avgMs ? Math.round(t.avgMs) + ' ms' : '—'],
+    ['Today', todayCount]
+  ];
+  $('#usageStats').innerHTML = stats.map(([l, n]) =>
+    '<div class="usg-stat"><div class="n">' + esc(String(n)) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
+  const rows = (j.events || []).map(e => {
+    const ok = e.status >= 200 && e.status < 300;
+    let time = '—';
+    try { time = new Date(e.ts).toLocaleTimeString(); } catch (err) {}
+    return '<tr>' +
+      '<td>' + esc(time) + '</td>' +
+      '<td>' + esc(e.kind || '') + '</td>' +
+      '<td>' + esc(e.provider || '—') + '</td>' +
+      '<td><code>' + esc(e.model || '—') + '</code></td>' +
+      '<td class="' + (ok ? 'ok' : 'bad') + '">' + (e.status || (ok ? 200 : '—')) + '</td>' +
+      '<td>' + (e.latencyMs ? e.latencyMs + ' ms' : '—') + '</td>' +
+      '<td>' + ((e.inTok || e.outTok) ? (e.inTok || 0) + ' / ' + (e.outTok || 0) : '—') + '</td>' +
+      '</tr>';
+  });
+  $('#usageLog').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="7" style="color:var(--dim2);padding:14px">No requests yet.</td></tr>';
+}
+$('#usageRefresh').addEventListener('click', renderUsage);
+$('#updateDismiss').addEventListener('click', () => $('#updateBar').classList.add('hidden'));
+
 /* ---------------- tabs ---------------- */
 function activateTab(name) {
   $$('#tabs button').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
   $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
   if (name === 'server') refreshState();
   if (name === 'settings') renderChainPreview();
+  if (name === 'usage') renderUsage();
 }
 $('#tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]');

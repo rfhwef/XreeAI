@@ -1,5 +1,6 @@
 #include "util.hpp"
 #include <windows.h>
+#include <wincrypt.h>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -201,4 +202,55 @@ std::string nowIso() {
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", tm.tm_year + 1900,
                   tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     return buf;
+}
+
+std::string nowDay() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    return buf;
+}
+
+std::string dpapiProtect(const std::string& plain) {
+    if (plain.empty()) return "";
+    DATA_BLOB in{(DWORD)plain.size(), (BYTE*)plain.data()};
+    DATA_BLOB out{};
+    if (!CryptProtectData(&in, L"XreeAI key", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return "";
+    std::string blob((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return base64Encode(blob);
+}
+
+std::string dpapiUnprotect(const std::string& b64) {
+    std::string blob = base64Decode(b64);
+    if (blob.empty()) return "";
+    DATA_BLOB in{(DWORD)blob.size(), (BYTE*)blob.data()};
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return "";
+    std::string plain((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return plain;
+}
+
+bool setRunAtLogin(bool enable) {
+    const wchar_t* runKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    HKEY h;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, runKey, 0, KEY_SET_VALUE, &h) != ERROR_SUCCESS) return false;
+    LONG r = ERROR_SUCCESS;
+    if (enable) {
+        wchar_t exe[MAX_PATH * 4];
+        DWORD n = GetModuleFileNameW(nullptr, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+        std::wstring cmd = L"\"" + std::wstring(exe, n) + L"\"";
+        r = RegSetValueExW(h, L"XreeAI", 0, REG_SZ, (const BYTE*)cmd.c_str(),
+                           (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        r = RegDeleteValueW(h, L"XreeAI");
+        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    }
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
 }

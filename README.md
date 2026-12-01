@@ -24,20 +24,34 @@ cmd:
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/rfhwef/XreeAI/main/install.ps1 | iex"
 ```
 
-Installs to `%LOCALAPPDATA%\XreeAI`, adds Desktop and Start Menu shortcuts, and launches the app. Run the script directly for options: `-Version 1.1.0`, `-InstallDir <path>`, `-NoLaunch`, `-NoShortcuts`.
+Installs to `%LOCALAPPDATA%\XreeAI`, adds Desktop and Start Menu shortcuts, and launches the app. Run the script directly for options: `-Version 1.1.0`, `-InstallDir <path>`, `-NoLaunch`, `-NoShortcuts`. The download is verified against the release's published SHA256 before it is moved into place.
+
+winget (after the manifests in [`packaging/winget`](packaging/winget) are accepted into `microsoft/winget-pkgs`):
+
+```bat
+winget install rfhwef.XreeAI
+```
 
 ---
 
 ## Features
 
 - **79 providers** — free tiers, trials and relays. 67 chat/LLM, 7 web-search, TTS, vector and special providers.
-- **Chain fallback** — a bare model name is tried across every enabled provider; `provider:model` pins one. Failover happens until the first token is committed.
-- **Four-tab UI** — Chat, Manage (API keys), Server, Settings.
+- **Chain fallback** — a bare model name is tried across every enabled provider; `provider:model` pins one. Failover happens until the first token is committed, and mid-stream failures splice the next candidate into the same response.
+- **Health-aware routing** — providers are ordered by recent success rate, latency and consecutive failures, so a flaky provider drops back automatically without you touching the chain.
+- **Tool calling + vision passthrough** — OpenAI `tools`/`tool_choice` and multimodal (image) content are forwarded intact to the provider, in both streaming and non-streaming mode. Image-bearing requests are fronted with vision-capable models; toggle **Vision fallback** in Settings to turn that routing off.
+- **Anthropic ⇄ OpenAI translation** — `/v1/messages` accepts Anthropic tools, `tool_use`/`tool_result` blocks and image blocks, translating them to the OpenAI shape on the way out and back on the way in (including a streaming event adapter).
+- **Capability-aware endpoints** — `/v1/embeddings` fronts known embedding models when the model is `auto`.
+- **Usage dashboard** — per-request log with provider, model, status, latency and tokens, plus today's counts (`GET /api/usage`).
+- **Five-tab UI** — Chat, Manage (API keys), Server, Usage, Settings.
 - **Manage filters** — search, *No credit card*, *Already added*, *Enabled*, multi-select.
 - **Local API server** — drop-in OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) endpoints with streaming and optional bearer auth, so any OpenAI/Anthropic SDK or tool can use your free providers.
 - **Web grounding** — optional Brave / Tavily / Exa / Firecrawl / Linkup / Parallel / SerpAPI search injected into prompts with citations.
-- **Text-to-speech** — speak replies via Speechify.
-- **Streaming everywhere** — server-sent events from provider → app → browser.
+- **Text-to-speech** — speak replies via Speechify, keyless Google TTS fallback.
+- **Keys encrypted at rest** — saved keys are sealed with Windows DPAPI for the current user, stored as `enc:` blobs in the config.
+- **Tray + start with Windows** — a system-tray icon opens the UI or quits; optional run-at-login and a single-instance guard (a second launch raises the first window instead of starting another server).
+- **Update check** — the app checks the latest GitHub release on startup and shows a banner when a newer version exists.
+- **Hardened HTTP edge** — 32 KB header cap with `431`, 64 MB body cap, and a concurrency gate that sheds load above 128 in-flight connections.
 - **Self-contained** — statically linked, no runtime to install. Config is a single JSON file next to the exe.
 
 ---
@@ -47,7 +61,7 @@ Installs to `%LOCALAPPDATA%\XreeAI`, adds Desktop and Start Menu shortcuts, and 
 - **Windows 10/11 (x64)** to run.
 - To build: **MinGW-w64 g++** with C++20 (e.g. the winlibs / MSYS2 toolchain) **or** MSVC 2022. **CMake 3.20+** optional.
 
-Only the Windows SDK libraries `winhttp`, `ws2_32` and `shell32` are used — no third-party dependencies. The JSON parser is vendored (`src/json.hpp`).
+Only the Windows SDK libraries `winhttp`, `ws2_32`, `shell32`, `crypt32` and `advapi32` are used — no third-party dependencies. The JSON parser is vendored (`src/json.hpp`).
 
 ---
 
@@ -74,10 +88,15 @@ g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter \
     -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
     -o build/XreeAI.exe \
     src/main.cpp src/util.cpp src/net.cpp src/httpd.cpp src/providers.cpp src/app.cpp \
-    -lwinhttp -lws2_32 -lshell32 -static-libgcc -static-libstdc++
+    -lwinhttp -lws2_32 -lshell32 -lcrypt32 -ladvapi32 -static-libgcc -static-libstdc++
 ```
 
 The binary lands in `build/XreeAI.exe`.
+
+### Packaging
+
+- `packaging/gen-winget.ps1 -Exe build\XreeAI.exe [-Version x.y.z] [-Validate]` reads the project version, computes the SHA256 and writes the winget manifests in [`packaging/winget`](packaging/winget).
+- `packaging/sign.ps1 -Thumbprint <thumbprint>` (or `-Pfx <file>`) Authenticode-signs the exe with `signtool`. A code-signing certificate is required — there is none bundled.
 
 ---
 
@@ -107,7 +126,7 @@ Double-click `XreeAI.exe`. It starts a local web server, picks the first free po
    - Also set temperature, max tokens, system prompt, request timeout and the default web-search provider here.
 3. **Chat** — pick a provider and model (or use Chain mode), then talk. Failed attempts are shown as trace lines with the reason.
 
-Keys are stored **locally in plaintext** in `data/config.json` and are masked in every UI/API response.
+Keys are sealed with **Windows DPAPI** (current user) and stored as `enc:` blobs in `data/config.json`; they are masked in every UI/API response. A key sealed by another Windows user or machine cannot be decrypted and is treated as unset.
 
 ---
 
@@ -127,6 +146,8 @@ In the **Server** tab, set host/port (default `127.0.0.1:8789`), optionally a be
 | `GET /health` | liveness |
 
 Set `model` to `auto` / `chain` to use your Settings chain, or `provider:model` to pin a provider.
+
+Requests that carry `tools`, `tool_choice` or image content are passed through to the provider unmodified (aggregation extras like web search are skipped), so OpenAI-style function calling and vision work end to end. The `/v1/messages` endpoint accepts Anthropic tools and image blocks and translates both directions.
 
 ```sh
 # OpenAI-compatible
@@ -181,18 +202,23 @@ Speechify — text-to-speech (`speechify`), Pinecone — vector DB key storage (
 ```
 CMakeLists.txt
 src/
-  main.cpp        entry, port scan, browser launch
-  util.{hpp,cpp}  paths, UTF-8, base64, file IO
-  net.{hpp,cpp}   WinHTTP client (incl. streaming)
+  main.cpp        entry, port scan, tray + single instance, browser launch
+  util.{hpp,cpp}  paths, UTF-8, base64, DPAPI, run-at-login, file IO
+  net.{hpp,cpp}   WinHTTP client (incl. streaming with status hook)
   httpd.{hpp,cpp} Winsock HTTP server
   providers.*     provider registry
-  app.*           chat engine, chain fallback, UI + API routes, config
+  app.*           chat engine, chain fallback, passthrough, usage, UI + API routes, config
   web_ui.hpp      embedded single-page UI (HTML/CSS/JS)
   json.hpp        nlohmann/json (vendored)
+packaging/
+  winget/         winget manifests (portable installer)
+  gen-winget.ps1  fills version + SHA256 into the manifests
+  sign.ps1        Authenticode signing via signtool
+install.ps1       PowerShell installer (latest release, SHA256-verified)
 ```
 
 ## Notes
 
-- Windows-only (WinHTTP + Winsock).
-- Keys at rest are plaintext in `data/config.json`; that directory is gitignored.
+- Windows-only (WinHTTP + Winsock + DPAPI).
+- Keys at rest are DPAPI-encrypted in `data/config.json`; that directory is gitignored.
 - Free tiers change without notice — if a provider starts erroring, check its dashboard.

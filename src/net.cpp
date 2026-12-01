@@ -70,7 +70,8 @@ std::string winErr(const char* what) {
 
 }  // namespace
 
-HttpResp httpRequestStream(const HttpReq& req, const std::function<bool(const char*, size_t)>& onData) {
+HttpResp httpRequestStream(const HttpReq& req, const std::function<bool(const char*, size_t)>& onData,
+                           const HttpStartFn& onStart) {
     HttpResp resp;
     std::wstring wurl = widen(req.url);
     URL_COMPONENTS uc{};
@@ -158,6 +159,13 @@ HttpResp httpRequestStream(const HttpReq& req, const std::function<bool(const ch
                                 raw.data(), &rawSize, WINHTTP_NO_HEADER_INDEX)) {
             resp.headers = parseRawHeaders(raw);
         }
+    }
+
+    if (onStart && !onStart(resp.status, resp.headers)) {
+        resp.aborted = true;
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(conn);
+        return resp;
     }
 
     char buf[16384];

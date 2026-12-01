@@ -344,7 +344,10 @@ void HttpServer::serveClient(uintptr_t sockRaw) {
             return;
         }
         buf.append(tmp, (size_t)r);
-        if (buf.size() > 256 * 1024) {
+        if (buf.size() > 32 * 1024) {
+            const char* tooLong =
+                "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            ::send(s, tooLong, (int)strlen(tooLong), 0);
             ::closesocket(s);
             return;
         }

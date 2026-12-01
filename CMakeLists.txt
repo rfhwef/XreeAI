@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(XreeAI VERSION 1.2.0 LANGUAGES CXX)
+project(XreeAI VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,9 +24,9 @@ target_link_libraries(XreeAI PRIVATE Threads::Threads)
 
 if(MSVC)
   target_compile_options(XreeAI PRIVATE /W4 /utf-8)
-  target_link_libraries(XreeAI PRIVATE winhttp ws2_32 shell32)
+  target_link_libraries(XreeAI PRIVATE winhttp ws2_32 shell32 crypt32 advapi32)
 else()
   target_compile_options(XreeAI PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
-  target_link_libraries(XreeAI PRIVATE winhttp ws2_32 shell32)
+  target_link_libraries(XreeAI PRIVATE winhttp ws2_32 shell32 crypt32 advapi32)
   target_link_options(XreeAI PRIVATE -static-libgcc -static-libstdc++)
 endif()

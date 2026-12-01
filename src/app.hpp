@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <deque>
 #include <mutex>
 #include <atomic>
 
@@ -30,11 +31,34 @@ struct Settings {
     std::string apiHost = "127.0.0.1";
     std::string apiToken;
     bool autoStartServer = false;
+    bool visionFallback = true;  // route image inputs to vision-capable models
+    bool runAtLogin = false;
 };
 
 struct ModelCacheEntry {
     int64_t at = 0;
     nlohmann::json models;  // array of ids
+};
+
+struct ProviderStat {
+    int ok = 0;
+    int fail = 0;
+    int consecFail = 0;
+    int64_t lastFailAt = 0;
+    double emaMs = 0;  // exponential moving average of success latency
+    std::string lastError;
+};
+
+struct UsageEvent {
+    int64_t ts = 0;
+    std::string kind;  // chat | embeddings | image | speech
+    std::string provider;
+    std::string model;
+    std::string error;
+    int status = 0;
+    int latencyMs = 0;
+    int inTokens = 0;
+    int outTokens = 0;
 };
 
 struct AppState {
@@ -48,7 +72,22 @@ struct AppState {
     HttpServer apiServer;
     std::map<std::string, ModelCacheEntry> modelCache;
     std::mutex cacheMtx;
+
+    std::map<std::string, ProviderStat> stats;
+    std::mutex statMtx;
+
+    std::deque<UsageEvent> usage;  // most recent first
+    std::map<std::string, int> usageToday;  // provider -> requests today
+    std::string usageDay;                   // YYYY-MM-DD the counters belong to
+    std::mutex usageMtx;
+
+    std::string updateTag;  // latest release tag when newer, else empty
+    std::string updateUrl;
 };
+
+void recordStat(AppState& st, const std::string& provider, bool ok, int latencyMs, const std::string& error);
+void recordUsage(AppState& st, const UsageEvent& ev);
+void checkForUpdate(AppState& st);
 
 void appInit(AppState& st, const std::string& dataDir);
 void appSave(AppState& st);
