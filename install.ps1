@@ -53,10 +53,14 @@ try {
     throw "download failed: $($_.Exception.Message)"
 }
 
-$fi = Get-Item $exe
-if ($fi.Length -lt 1MB) { throw "download looks truncated ($($fi.Length) bytes)" }
-$magic = [System.IO.File]::ReadAllBytes($exe)[0..1]
-if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) { throw "downloaded file is not a Windows executable" }
+$expected = $asset.digest
+if (-not $expected) { throw "release $($release.tag_name) publishes no SHA256 digest" }
+$expected = ($expected -replace "^sha256:", "").ToLowerInvariant()
+$actual = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) {
+    Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    throw "SHA256 mismatch: expected $expected, got $actual"
+}
 
 $running = Get-Process -Name "XreeAI" -ErrorAction SilentlyContinue
 if ($running) {
