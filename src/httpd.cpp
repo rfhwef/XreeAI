@@ -51,6 +51,50 @@ std::map<std::string, std::string> parseQuery(const std::string& q) {
     return out;
 }
 
+// Decodes a chunked request body. Returns false on malformed framing; sets
+// `complete` once the terminating zero-length chunk (and trailers) is seen.
+bool decodeChunkedBody(const std::string& raw, std::string& out, bool& complete) {
+    out.clear();
+    complete = false;
+    size_t pos = 0;
+    while (true) {
+        size_t lineEnd = raw.find("\r\n", pos);
+        if (lineEnd == std::string::npos) return true;  // need more bytes
+        std::string line = raw.substr(pos, lineEnd - pos);
+        size_t semi = line.find(';');
+        std::string hex = trim(semi == std::string::npos ? line : line.substr(0, semi));
+        if (hex.empty()) return false;
+        size_t sz = 0;
+        for (char c : hex) {
+            int v;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            else return false;
+            sz = sz * 16 + (size_t)v;
+            if (sz > 64 * 1024 * 1024) return false;
+        }
+        pos = lineEnd + 2;
+        if (sz == 0) {
+            // Skip any trailer headers until the blank line that terminates the body.
+            while (true) {
+                size_t e = raw.find("\r\n", pos);
+                if (e == std::string::npos) return true;  // need more bytes
+                if (e == pos) {
+                    complete = true;
+                    return true;
+                }
+                pos = e + 2;
+            }
+        }
+        if (raw.size() < pos + sz + 2) return true;  // need more bytes
+        out.append(raw, pos, sz);
+        pos += sz;
+        if (raw.compare(pos, 2, "\r\n") != 0) return false;
+        pos += 2;
+    }
+}
+
 const char* reasonPhrase(int status) {
     switch (status) {
         case 200: return "OK";
@@ -128,7 +172,13 @@ bool HttpResponse::writeAll(const char* data, size_t n) {
 }
 
 void HttpResponse::send(int status, const std::string& contentType, const std::string& body) {
-    if (started_ || finished_) return;
+    if (finished_) return;
+    if (started_) {
+        // Streaming already began; headers are on the wire and can't be rewritten.
+        // Close the stream so the client doesn't hang on a response that never ends.
+        end();
+        return;
+    }
     started_ = true;
     finished_ = true;
     std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reasonPhrase(status) + "\r\n";
@@ -150,8 +200,6 @@ void HttpResponse::send(int status, const std::string& contentType, const std::s
 }
 
 void HttpResponse::sendJson(int status, const std::string& json) {
-    if (extraHeaders_.find("Access-Control-Allow-Origin") == std::string::npos)
-        setHeader("Access-Control-Allow-Origin", "*");
     send(status, "application/json; charset=utf-8", json);
 }
 
@@ -224,6 +272,30 @@ void HttpServer::stop() {
         listenSock_ = (uintptr_t)-1;
     }
     if (acceptThread_.joinable()) acceptThread_.join();
+    std::vector<Worker> pending;
+    {
+        std::lock_guard<std::mutex> lk(workersMtx_);
+        pending.swap(workers_);
+    }
+    for (auto& w : pending) {
+        if (!w.t.joinable()) continue;
+        if (w.t.get_id() == std::this_thread::get_id()) {
+            w.t.detach();
+            continue;
+        }
+        w.t.join();
+    }
+}
+
+void HttpServer::reapWorkersLocked() {
+    for (auto it = workers_.begin(); it != workers_.end();) {
+        if (it->done->load()) {
+            if (it->t.joinable()) it->t.join();
+            it = workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void HttpServer::acceptLoop() {
@@ -242,16 +314,21 @@ void HttpServer::acceptLoop() {
             continue;
         }
         active_++;
-        std::thread([this, c, peer] {
-            serveClient((uintptr_t)c);
-            active_--;
-        }).detach();
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::lock_guard<std::mutex> lk(workersMtx_);
+        reapWorkersLocked();
+        workers_.push_back(Worker{std::thread([this, c, done] {
+                                      serveClient((uintptr_t)c);
+                                      done->store(true);
+                                      active_--;
+                                  }),
+                                  done});
     }
 }
 
 void HttpServer::serveClient(uintptr_t sockRaw) {
     SOCKET s = (SOCKET)sockRaw;
-    DWORD rcv = 30000, snd = 60000;
+    DWORD rcv = 30000, snd = 300000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv, sizeof(rcv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd, sizeof(snd));
 
@@ -311,46 +388,88 @@ void HttpServer::serveClient(uintptr_t sockRaw) {
     {
         sockaddr_in peerAddr{};
         int pl = sizeof(peerAddr);
-        if (getpeername(s, (sockaddr*)&peerAddr, &pl) == 0) req.remote = inet_ntoa(peerAddr.sin_addr);
-        else req.remote = "0.0.0.0";
+        char ipbuf[INET_ADDRSTRLEN] = {0};
+        if (getpeername(s, (sockaddr*)&peerAddr, &pl) == 0 &&
+            inet_ntop(AF_INET, &peerAddr.sin_addr, ipbuf, sizeof(ipbuf)))
+            req.remote = ipbuf;
+        else
+            req.remote = "0.0.0.0";
     }
 
     std::string body = buf.substr(headerEnd + 4);
-    size_t contentLen = 0;
-    auto clIt = req.headers.find("content-length");
-    if (clIt != req.headers.end()) {
-        try {
-            contentLen = (size_t)std::stoull(clIt->second);
-        } catch (...) {
-            contentLen = 0;
-        }
+
+    bool chunked = false;
+    auto teIt = req.headers.find("transfer-encoding");
+    if (teIt != req.headers.end()) {
+        std::string v = teIt->second;
+        for (auto& ch : v) ch = (char)tolower((unsigned char)ch);
+        if (v.find("chunked") != std::string::npos) chunked = true;
     }
-    if (contentLen > 64 * 1024 * 1024) {
-        const char* tooBig = "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n";
-        ::send(s, tooBig, (int)strlen(tooBig), 0);
+
+    auto tooBig = [&] {
+        const char* r = "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n";
+        ::send(s, r, (int)strlen(r), 0);
         ::closesocket(s);
-        return;
+    };
+
+    if (chunked) {
+        for (;;) {
+            if (body.size() > 64 * 1024 * 1024) {
+                tooBig();
+                return;
+            }
+            std::string decoded;
+            bool complete = false;
+            if (!decodeChunkedBody(body, decoded, complete)) {
+                const char* bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+                ::send(s, bad, (int)strlen(bad), 0);
+                ::closesocket(s);
+                return;
+            }
+            if (complete) {
+                req.body = std::move(decoded);
+                break;
+            }
+            int r = ::recv(s, tmp, sizeof(tmp), 0);
+            if (r <= 0) {
+                ::closesocket(s);
+                return;
+            }
+            body.append(tmp, (size_t)r);
+        }
+    } else {
+        size_t contentLen = 0;
+        auto clIt = req.headers.find("content-length");
+        if (clIt != req.headers.end()) {
+            try {
+                contentLen = (size_t)std::stoull(clIt->second);
+            } catch (...) {
+                contentLen = 0;
+            }
+        }
+        if (contentLen > 64 * 1024 * 1024) {
+            tooBig();
+            return;
+        }
+        if (req.headers.count("expect") && body.size() < contentLen) {
+            const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+            ::send(s, cont, (int)strlen(cont), 0);
+        }
+        while (body.size() < contentLen) {
+            int r = ::recv(s, tmp, (int)((contentLen - body.size()) > sizeof(tmp) ? sizeof(tmp) : (contentLen - body.size())), 0);
+            if (r <= 0) break;
+            body.append(tmp, (size_t)r);
+        }
+        body = body.substr(0, contentLen);
+        req.body = std::move(body);
     }
-    if (req.headers.count("expect") && body.size() < contentLen) {
-        const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-        ::send(s, cont, (int)strlen(cont), 0);
-    }
-    while (body.size() < contentLen) {
-        int r = ::recv(s, tmp, (int)((contentLen - body.size()) > sizeof(tmp) ? sizeof(tmp) : (contentLen - body.size())), 0);
-        if (r <= 0) break;
-        body.append(tmp, (size_t)r);
-    }
-    body = body.substr(0, contentLen);
-    req.body = std::move(body);
 
     HttpResponse resp(sockRaw);
     try {
         if (handler_) handler_(req, resp);
     } catch (const std::exception& e) {
-        resp.setHeader("Access-Control-Allow-Origin", "*");
         resp.sendJson(500, std::string("{\"error\":\"") + e.what() + "\"}");
     } catch (...) {
-        resp.setHeader("Access-Control-Allow-Origin", "*");
         resp.sendJson(500, "{\"error\":\"internal server error\"}");
     }
     if (!resp.finished()) resp.send(204, "", "");

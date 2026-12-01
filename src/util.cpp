@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <mutex>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cstdio>
@@ -46,7 +48,9 @@ std::string readFile(const std::string& path) {
 }
 
 bool writeFileAtomic(const std::string& path, const std::string& data) {
-    std::string tmp = path + ".tmp";
+    static std::atomic<unsigned> seq{0};
+    std::string tmp = path + ".tmp." + std::to_string(GetCurrentProcessId()) + "." +
+                      std::to_string(seq.fetch_add(1));
     {
         std::ofstream f(widen(tmp).c_str(), std::ios::binary | std::ios::trunc);
         if (!f) return false;
@@ -144,8 +148,10 @@ std::string base64Decode(const std::string& in) {
 std::string hexId(size_t n) {
     static const char* hex = "0123456789abcdef";
     static std::mt19937_64 rng{std::random_device{}()};
+    static std::mutex mtx;
     std::string out;
     out.reserve(n);
+    std::lock_guard<std::mutex> lk(mtx);
     for (size_t i = 0; i < n; ++i) out += hex[rng() & 15];
     return out;
 }

@@ -35,6 +35,40 @@ struct Candidate {
 };
 using EmitFn = std::function<void(const std::string&, const json&)>;
 
+Settings snapshotSettings(AppState& st) {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    return st.settings;
+}
+
+bool isLoopbackOrigin(const std::string& o) {
+    auto hostIs = [&](const std::string& schemeHost) {
+        if (o.rfind(schemeHost, 0) != 0) return false;
+        size_t n = schemeHost.size();
+        return o.size() == n || o[n] == ':' || o[n] == '/';
+    };
+    return hostIs("http://127.0.0.1") || hostIs("https://127.0.0.1") || hostIs("http://localhost") ||
+           hostIs("https://localhost") || hostIs("http://[::1]") || hostIs("https://[::1]");
+}
+
+void setCorsIfLocal(const HttpRequest& req, HttpResponse& resp) {
+    std::string origin = req.header("origin");
+    if (!origin.empty() && isLoopbackOrigin(origin)) {
+        resp.setHeader("Access-Control-Allow-Origin", origin);
+        resp.setHeader("Vary", "Origin");
+    }
+}
+
+void failResponse(HttpResponse& resp, int status, const json& body) {
+    if (resp.streaming()) {
+        json ev = body;
+        ev["type"] = "error";
+        resp.writeRaw("data: " + ev.dump() + "\n\n");
+        resp.end();
+    } else {
+        resp.sendJson(status, body.dump());
+    }
+}
+
 std::string extractApiError(const std::string& body) {
     try {
         json j = json::parse(body);
@@ -591,6 +625,11 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
                  const std::string& forcedProvider, const std::string& forcedModel, ChatParams prm,
                  bool doSearch, const EmitFn& emit) {
     ChatRun run;
+    std::string searchProvider;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        searchProvider = st.settings.searchProvider;
+    }
     if (doSearch) {
         std::string q;
         for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
@@ -601,7 +640,7 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
         }
         if (!q.empty()) {
             std::string serr;
-            json results = webSearch(st, st.settings.searchProvider, q, serr);
+            json results = webSearch(st, searchProvider, q, serr);
             if (results.is_array() && !results.empty()) {
                 emit("search", json{{"results", results}});
                 std::string block = "Web search results. Cite sources inline as [n] when you use them.\n\n";
@@ -716,27 +755,30 @@ void handleUiChat(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         resp.sendJson(400, json{{"error", "messages required"}}.dump());
         return;
     }
-    ChatParams prm = chatParamsFrom(in, st.settings);
+    Settings S = snapshotSettings(st);
+    ChatParams prm = chatParamsFrom(in, S);
     std::string provider = in.value("provider", std::string(""));
     std::string model = in.value("model", std::string(""));
-    bool chainMode = in.value("chainMode", st.settings.useChain);
-    bool useSearch = in.value("webSearch", st.settings.webSearch);
-    std::vector<std::string> chain = st.settings.chain;
+    bool chainMode = in.value("chainMode", S.useChain);
+    bool useSearch = in.value("webSearch", S.webSearch);
+    std::vector<std::string> chain = S.chain;
     if (in.contains("chain") && in["chain"].is_array()) {
         chain.clear();
         for (auto& v : in["chain"])
             if (v.is_string()) chain.push_back(v.get<std::string>());
     }
-    if (!st.settings.systemPrompt.empty()) {
+    if (!S.systemPrompt.empty()) {
         bool hasSystem = !msgs.empty() && msgs.front().role == "system";
-        if (!hasSystem) msgs.insert(msgs.begin(), ChatMessage{"system", st.settings.systemPrompt});
+        if (!hasSystem) msgs.insert(msgs.begin(), ChatMessage{"system", S.systemPrompt});
     }
-    if (!chainMode && provider != st.settings.lastProvider) {
-        st.settings.lastProvider = provider;
+    if (!chainMode && provider != S.lastProvider) {
+        {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            st.settings.lastProvider = provider;
+        }
         appSave(st);
     }
 
-    resp.setHeader("Access-Control-Allow-Origin", "*");
     resp.beginStream(200, "text/event-stream; charset=utf-8");
     auto emit = [&](const std::string& kind, const json& data) {
         json ev = data;
@@ -829,6 +871,9 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     int oldPort = 0;
     std::string oldHost;
+    int newPort = 0;
+    std::string newHost;
+    json settingsOut;
     bool wasRunning = st.apiServer.running();
     {
         std::lock_guard<std::mutex> lk(st.mtx);
@@ -860,17 +905,22 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         if (in.contains("autoStartServer") && in["autoStartServer"].is_boolean()) s.autoStartServer = in["autoStartServer"].get<bool>();
         if (in.contains("lastProvider") && in["lastProvider"].is_string()) s.lastProvider = in["lastProvider"].get<std::string>();
         if (in.contains("lastModel") && in["lastModel"].is_string()) s.lastModel = in["lastModel"].get<std::string>();
+        // Binding to all interfaces with no token would expose the API to the LAN.
+        if (s.apiHost == "0.0.0.0" && s.apiToken.empty()) s.apiHost = "127.0.0.1";
+        newPort = s.apiPort;
+        newHost = s.apiHost;
+        settingsOut = settingsJson(s);
     }
     appSave(st);
 
     std::string restartErr;
     bool restarted = false;
-    if (wasRunning && (oldPort != st.settings.apiPort || oldHost != st.settings.apiHost)) {
+    if (wasRunning && (oldPort != newPort || oldHost != newHost)) {
         stopApiServer(st);
         restarted = startApiServer(st, restartErr);
     }
     resp.sendJson(200, json{{"ok", true},
-                            {"settings", settingsJson(st.settings)},
+                            {"settings", settingsOut},
                             {"serverRestarted", restarted},
                             {"serverError", restartErr}}
                             .dump());
@@ -912,6 +962,7 @@ void handleUiServer(AppState& st, const HttpRequest& req, HttpResponse& resp) {
 void handleUiModels(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     std::string id = req.param("provider");
     bool force = req.param("force") == "1";
+    Settings S = snapshotSettings(st);
     if (id.empty()) {
         resp.sendJson(400, json{{"error", "provider required"}}.dump());
         return;
@@ -931,7 +982,7 @@ void handleUiModels(AppState& st, const HttpRequest& req, HttpResponse& resp) {
                 if (seen.insert(s).second) models.push_back(json::object({{"id", s}, {"provider", p.id}}));
             }
         }
-        for (auto& c : st.settings.chain)
+        for (auto& c : S.chain)
             if (seen.insert(c).second) models.push_back(json::object({{"id", c}, {"provider", "chain"}}));
         resp.sendJson(200, json{{"models", models}}.dump());
         return;
@@ -946,7 +997,11 @@ void handleUiModels(AppState& st, const HttpRequest& req, HttpResponse& resp) {
 // ---------- API server (OpenAI + Anthropic compatible) ----------
 
 bool apiAuthorized(AppState& st, const HttpRequest& req) {
-    std::string token = st.settings.apiToken;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        token = st.settings.apiToken;
+    }
     if (token.empty()) return true;
     std::string a = req.header("authorization");
     std::string prefix = "Bearer ";
@@ -968,8 +1023,13 @@ struct ApiRoute {
 
 ApiRoute resolveApiModel(AppState& st, const std::string& modelIn) {
     std::string m = trim(modelIn);
+    std::vector<std::string> chain;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        chain = st.settings.chain;
+    }
     if (m.empty() || m == "auto" || m == "chain" || m == "xree" || m == "xree-auto")
-        return ApiRoute{st.settings.chain, "", ""};
+        return ApiRoute{chain, "", ""};
     size_t colon = m.find(':');
     if (colon != std::string::npos && findProvider(m.substr(0, colon)))
         return ApiRoute{{}, m.substr(0, colon), m.substr(colon + 1)};
@@ -987,16 +1047,20 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
         resp.sendJson(400, errBody("messages is required").dump());
         return;
     }
+    Settings S = snapshotSettings(st);
     std::string modelRequested = requestedModelFor(in);
     bool stream = in.value("stream", false);
     ChatParams prm;
-    prm.temperature = in.contains("temperature") && in["temperature"].is_number() ? in["temperature"].get<double>() : st.settings.temperature;
-    if (in.contains("max_tokens") && in["max_tokens"].is_number()) prm.maxTokens = in["max_tokens"].get<int>();
+    prm.temperature = in.contains("temperature") && in["temperature"].is_number()
+                          ? std::clamp(in["temperature"].get<double>(), 0.0, 2.0)
+                          : S.temperature;
+    if (in.contains("max_tokens") && in["max_tokens"].is_number())
+        prm.maxTokens = std::clamp(in["max_tokens"].get<int>(), 1, 65536);
     else if (in.contains("max_completion_tokens") && in["max_completion_tokens"].is_number())
-        prm.maxTokens = in["max_completion_tokens"].get<int>();
+        prm.maxTokens = std::clamp(in["max_completion_tokens"].get<int>(), 1, 65536);
     else
-        prm.maxTokens = st.settings.maxTokens;
-    prm.timeoutMs = st.settings.requestTimeoutMs;
+        prm.maxTokens = S.maxTokens;
+    prm.timeoutMs = S.requestTimeoutMs;
     ApiRoute route = resolveApiModel(st, modelRequested);
     std::string id = "chatcmpl-" + hexId(24);
     int64_t created = nowMs() / 1000;
@@ -1004,7 +1068,7 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
     if (!stream) {
         std::string text;
         ChatRun run = runChain(st, msgs, route.chain, route.forcedProvider, route.forcedModel, prm,
-                               st.settings.webSearch,
+                               S.webSearch,
                                [&](const std::string& k, const json& d) {
                                    if (k == "token" && d.contains("v") && d["v"].is_string())
                                        text += d["v"].get<std::string>();
@@ -1027,7 +1091,6 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
         return;
     }
 
-    resp.setHeader("Access-Control-Allow-Origin", "*");
     resp.beginStream(200, "text/event-stream; charset=utf-8");
     auto send = [&](const json& j) { resp.writeRaw("data: " + j.dump() + "\n\n"); };
     auto chunk = [&](const json& delta, const std::string& finish) {
@@ -1040,7 +1103,7 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
     };
     chunk(json{{"role", "assistant"}}, "");
     ChatRun run = runChain(st, msgs, route.chain, route.forcedProvider, route.forcedModel, prm,
-                           st.settings.webSearch, [&](const std::string& k, const json& d) {
+                           S.webSearch, [&](const std::string& k, const json& d) {
                                if (k == "token" && d.contains("v")) chunk(json{{"content", d["v"]}}, "");
                            });
     if (!run.ok) {
@@ -1065,12 +1128,17 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
         std::string sys = contentToString(in["system"]);
         if (!sys.empty()) msgs.insert(msgs.begin(), ChatMessage{"system", sys});
     }
+    Settings S = snapshotSettings(st);
     std::string modelRequested = in.value("model", std::string("auto"));
     bool stream = in.value("stream", false);
     ChatParams prm;
-    prm.temperature = in.contains("temperature") && in["temperature"].is_number() ? in["temperature"].get<double>() : st.settings.temperature;
-    prm.maxTokens = in.contains("max_tokens") && in["max_tokens"].is_number() ? in["max_tokens"].get<int>() : 1024;
-    prm.timeoutMs = st.settings.requestTimeoutMs;
+    prm.temperature = in.contains("temperature") && in["temperature"].is_number()
+                          ? std::clamp(in["temperature"].get<double>(), 0.0, 2.0)
+                          : S.temperature;
+    prm.maxTokens = in.contains("max_tokens") && in["max_tokens"].is_number()
+                        ? std::clamp(in["max_tokens"].get<int>(), 1, 65536)
+                        : 1024;
+    prm.timeoutMs = S.requestTimeoutMs;
     ApiRoute route = resolveApiModel(st, modelRequested);
     std::string id = "msg_" + hexId(24);
     int pt = estTokens(req.body);
@@ -1078,7 +1146,7 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
     if (!stream) {
         std::string text;
         ChatRun run = runChain(st, msgs, route.chain, route.forcedProvider, route.forcedModel, prm,
-                               st.settings.webSearch,
+                               S.webSearch,
                                [&](const std::string& k, const json& d) {
                                    if (k == "token" && d.contains("v") && d["v"].is_string())
                                        text += d["v"].get<std::string>();
@@ -1099,7 +1167,6 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
         return;
     }
 
-    resp.setHeader("Access-Control-Allow-Origin", "*");
     resp.beginStream(200, "text/event-stream; charset=utf-8");
     auto sendEv = [&](const std::string& ev, const json& data) {
         resp.writeRaw("event: " + ev + "\ndata: " + data.dump() + "\n\n");
@@ -1116,7 +1183,7 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
     sendEv("content_block_start", json{{"type", "content_block_start"}, {"index", 0}, {"content_block", json{{"type", "text"}, {"text", ""}}}});
     std::string text;
     ChatRun run = runChain(st, msgs, route.chain, route.forcedProvider, route.forcedModel, prm,
-                           st.settings.webSearch, [&](const std::string& k, const json& d) {
+                           S.webSearch, [&](const std::string& k, const json& d) {
                                if (k == "token" && d.contains("v")) {
                                    text += d["v"].get<std::string>();
                                    sendEv("content_block_delta", json{{"type", "content_block_delta"},
@@ -1138,9 +1205,10 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
 }
 
 void handleV1Models(AppState& st, HttpResponse& resp) {
+    Settings S = snapshotSettings(st);
     json list = json::array();
     std::set<std::string> seen;
-    for (auto& c : st.settings.chain) {
+    for (auto& c : S.chain) {
         if (c.empty() || !seen.insert(c).second) continue;
         list.push_back(json{{"id", c}, {"object", "model"}, {"created", 0}, {"owned_by", "xree-chain"}});
     }
@@ -1161,7 +1229,7 @@ void handleV1Models(AppState& st, HttpResponse& resp) {
 }
 
 void apiRoutesImpl(AppState& st, const HttpRequest& req, HttpResponse& resp) {
-    resp.setHeader("Access-Control-Allow-Origin", "*");
+    setCorsIfLocal(req, resp);
     if (req.method == "OPTIONS") {
         resp.setHeader("Access-Control-Allow-Headers", "authorization, content-type, x-api-key, anthropic-version, anthropic-beta");
         resp.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -1206,6 +1274,7 @@ ProviderCfg providerCfg(AppState& st, const std::string& id) {
 }
 
 json appStateJson(AppState& st) {
+    Settings S = snapshotSettings(st);
     json providers = json::array();
     for (auto& p : providerRegistry()) {
         ProviderCfg cfg;
@@ -1224,14 +1293,14 @@ json appStateJson(AppState& st) {
                    {"extra", cfg.extra}};
         providers.push_back(pj);
     }
-    json settings = settingsJson(st.settings);
+    json settings = settingsJson(S);
     json state = {{"app", "XreeAI"},
                   {"version", XREE_VERSION},
                   {"uiPort", st.uiPort},
                   {"dataDir", st.dataDir},
                   {"apiRunning", st.apiServer.running()},
                   {"settings", settings},
-                  {"chain", st.settings.chain},
+                  {"chain", S.chain},
                   {"providers", providers}};
     return state;
 }
@@ -1285,6 +1354,8 @@ void appInit(AppState& st, const std::string& dataDir) {
 }
 
 void appSave(AppState& st) {
+    static std::mutex saveMtx;
+    std::lock_guard<std::mutex> save(saveMtx);
     json j;
     {
         std::lock_guard<std::mutex> lk(st.mtx);
@@ -1300,9 +1371,9 @@ void appSave(AppState& st) {
 
 void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     const std::string& path = req.path;
+    setCorsIfLocal(req, resp);
     try {
         if (req.method == "OPTIONS") {
-            resp.setHeader("Access-Control-Allow-Origin", "*");
             resp.setHeader("Access-Control-Allow-Headers", "content-type");
             resp.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
             resp.send(204, "", "");
@@ -1378,26 +1449,27 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
             return;
         }
         if (path == "/api/server/status" && req.method == "GET") {
+            Settings S = snapshotSettings(st);
             json endpoints = json::array();
             bool running = st.apiServer.running();
             if (running) {
-                std::string host = st.settings.apiHost == "0.0.0.0" ? "127.0.0.1" : st.settings.apiHost;
-                std::string base = "http://" + host + ":" + std::to_string(st.settings.apiPort);
+                std::string host = S.apiHost == "0.0.0.0" ? "127.0.0.1" : S.apiHost;
+                std::string base = "http://" + host + ":" + std::to_string(S.apiPort);
                 endpoints.push_back(base + "/v1/chat/completions");
                 endpoints.push_back(base + "/v1/models");
                 endpoints.push_back(base + "/v1/messages");
             }
             resp.sendJson(200, json{{"running", running},
-                                    {"port", st.settings.apiPort},
-                                    {"host", st.settings.apiHost},
-                                    {"tokenSet", !st.settings.apiToken.empty()},
+                                    {"port", S.apiPort},
+                                    {"host", S.apiHost},
+                                    {"tokenSet", !S.apiToken.empty()},
                                     {"endpoints", endpoints}}
                                     .dump());
             return;
         }
         resp.sendJson(404, json{{"error", "not found"}}.dump());
     } catch (const json::exception& e) {
-        resp.sendJson(400, json{{"error", std::string("bad request: ") + e.what()}}.dump());
+        failResponse(resp, 400, json{{"error", std::string("bad request: ") + e.what()}});
     }
 }
 
@@ -1405,16 +1477,21 @@ void apiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     try {
         apiRoutesImpl(st, req, resp);
     } catch (const json::exception& e) {
-        resp.sendJson(400, errBody(std::string("invalid JSON: ") + e.what()).dump());
+        failResponse(resp, 400, errBody(std::string("invalid JSON: ") + e.what()));
     } catch (const std::exception& e) {
-        resp.sendJson(500, errBody(std::string("server error: ") + e.what()).dump());
+        failResponse(resp, 500, errBody(std::string("server error: ") + e.what()));
     }
 }
 
 bool startApiServer(AppState& st, std::string& err) {
     if (st.apiServer.running()) return true;
-    int port = st.settings.apiPort;
-    std::string host = st.settings.apiHost;
+    Settings S = snapshotSettings(st);
+    int port = S.apiPort;
+    std::string host = S.apiHost;
+    if (host == "0.0.0.0" && S.apiToken.empty()) {
+        err = "refusing to bind 0.0.0.0 without an API token";
+        return false;
+    }
     if (!st.apiServer.start(port, [&st](const HttpRequest& rq, HttpResponse& rs) { apiRoutes(st, rq, rs); }, host)) {
         err = "failed to bind " + host + ":" + std::to_string(port) + " (port in use?)";
         return false;

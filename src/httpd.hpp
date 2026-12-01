@@ -4,6 +4,9 @@
 #include <functional>
 #include <atomic>
 #include <thread>
+#include <mutex>
+#include <vector>
+#include <memory>
 #include <cstdint>
 
 struct HttpRequest {
@@ -28,6 +31,7 @@ public:
     bool writeRaw(const std::string& data);
     void end();
     bool finished() const { return finished_; }
+    bool streaming() const { return started_ && !finished_; }
 
 private:
     bool writeAll(const char* data, size_t n);
@@ -49,14 +53,21 @@ public:
     int port() const { return port_; }
 
 private:
+    struct Worker {
+        std::thread t;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
     void acceptLoop();
     void serveClient(uintptr_t sock);
+    void reapWorkersLocked();
     std::atomic<bool> running_{false};
     uintptr_t listenSock_ = (uintptr_t)-1;
     int port_ = 0;
     HttpHandler handler_;
     std::thread acceptThread_;
     std::atomic<int> active_{0};
+    std::mutex workersMtx_;
+    std::vector<Worker> workers_;
 };
 
 void netInit();
