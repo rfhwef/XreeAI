@@ -27,12 +27,51 @@ std::string narrow(const std::wstring& s) {
 }
 
 std::string exeDir() {
+    std::string p = exePath();
+    auto pos = p.find_last_of("\\/");
+    if (pos != std::string::npos) p = p.substr(0, pos);
+    return p;
+}
+
+std::string exePath() {
     wchar_t buf[MAX_PATH * 4];
     DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
-    std::wstring p(buf, n);
-    auto pos = p.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) p = p.substr(0, pos);
-    return narrow(p);
+    return narrow(std::wstring(buf, n));
+}
+
+std::string sha256File(const std::string& path) {
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH h = 0;
+    std::string hex;
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h)) {
+        char buf[64 * 1024];
+        DWORD got = 0;
+        bool ok = true;
+        while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            if (!CryptHashData(h, (BYTE*)buf, got, 0)) {
+                ok = false;
+                break;
+            }
+        }
+        BYTE digest[32];
+        DWORD len = sizeof(digest);
+        if (ok && CryptGetHashParam(h, HP_HASHVAL, digest, &len, 0)) {
+            static const char* tbl = "0123456789abcdef";
+            hex.reserve(64);
+            for (DWORD i = 0; i < len; ++i) {
+                hex += tbl[digest[i] >> 4];
+                hex += tbl[digest[i] & 15];
+            }
+        }
+        CryptDestroyHash(h);
+    }
+    if (prov) CryptReleaseContext(prov, 0);
+    CloseHandle(f);
+    return hex;
 }
 
 std::string pathJoin(const std::string& a, const std::string& b) {

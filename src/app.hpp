@@ -33,6 +33,7 @@ struct Settings {
     bool autoStartServer = false;
     bool visionFallback = true;  // route image inputs to vision-capable models
     bool runAtLogin = false;
+    bool autoUpdate = true;      // replace the exe with a newer release at startup
 };
 
 struct ModelCacheEntry {

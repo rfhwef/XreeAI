@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdio>
+#include <windows.h>
 
 using nlohmann::json;
 using namespace std::chrono_literals;
@@ -1005,7 +1006,8 @@ json settingsJson(const Settings& s) {
                 {"apiToken", s.apiToken},
                 {"autoStartServer", s.autoStartServer},
                 {"visionFallback", s.visionFallback},
-                {"runAtLogin", s.runAtLogin}};
+                {"runAtLogin", s.runAtLogin},
+                {"autoUpdate", s.autoUpdate}};
 }
 
 ChatParams chatParamsFrom(const json& in, const Settings& s) {
@@ -1177,6 +1179,7 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
             s.runAtLogin = in["runAtLogin"].get<bool>();
             setRunAtLogin(s.runAtLogin);
         }
+        if (in.contains("autoUpdate") && in["autoUpdate"].is_boolean()) s.autoUpdate = in["autoUpdate"].get<bool>();
         if (in.contains("lastProvider") && in["lastProvider"].is_string()) s.lastProvider = in["lastProvider"].get<std::string>();
         if (in.contains("lastModel") && in["lastModel"].is_string()) s.lastModel = in["lastModel"].get<std::string>();
         // Binding to all interfaces with no token would expose the API to the LAN.
@@ -2565,6 +2568,12 @@ static bool versionNewer(const std::string& a, const std::string& b) {
 }
 
 void checkForUpdate(AppState& st) {
+    const std::string exe = exePath();
+    if (exe.empty()) return;
+    const std::string oldExe = exe + ".old";
+    // An earlier run may have swapped the image; the renamed file is free now.
+    DeleteFileW(widen(oldExe).c_str());
+
     HttpReq r;
     r.method = "GET";
     r.url = "https://api.github.com/repos/rfhwef/XreeAI/releases/latest";
@@ -2573,18 +2582,101 @@ void checkForUpdate(AppState& st) {
     r.receiveTimeoutMs = 15000;
     HttpResp hr = httpRequest(r);
     if (hr.status != 200) return;
+
+    std::string tag, pageUrl, assetUrl, digest;
     try {
         json j = json::parse(hr.body);
-        std::string tag = j.value("tag_name", std::string(""));
-        std::string url = j.value("html_url", std::string(""));
-        if (tag.empty()) return;
-        if (versionNewer(tag, XREE_VERSION)) {
-            std::lock_guard<std::mutex> lk(st.mtx);
-            st.updateTag = tag;
-            st.updateUrl = url;
+        tag = j.value("tag_name", std::string(""));
+        pageUrl = j.value("html_url", std::string(""));
+        if (j.contains("assets") && j["assets"].is_array()) {
+            for (auto& a : j["assets"]) {
+                if (!a.is_object()) continue;
+                if (a.value("name", std::string("")) == "XreeAI.exe") {
+                    assetUrl = a.value("browser_download_url", std::string(""));
+                    digest = a.value("digest", std::string(""));
+                    break;
+                }
+            }
+            if (assetUrl.empty()) {
+                for (auto& a : j["assets"]) {
+                    if (!a.is_object()) continue;
+                    std::string name = a.value("name", std::string(""));
+                    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
+                        assetUrl = a.value("browser_download_url", std::string(""));
+                        digest = a.value("digest", std::string(""));
+                        break;
+                    }
+                }
+            }
         }
     } catch (...) {
+        return;
     }
+    if (tag.empty()) return;
+
+    const bool newer = versionNewer(tag, XREE_VERSION);
+    // Only move forward; a local build ahead of (or equal to) the newest
+    // published release is left alone.
+    if (!newer) return;
+
+    auto setBanner = [&] {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.updateTag = tag;
+        st.updateUrl = pageUrl;
+    };
+
+    if (digest.rfind("sha256:", 0) == 0) digest = digest.substr(7);
+    std::transform(digest.begin(), digest.end(), digest.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    const bool digestOk = digest.size() == 64 &&
+                          std::all_of(digest.begin(), digest.end(), [](unsigned char c) {
+                              return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                          });
+    if (!digestOk || assetUrl.empty()) {
+        setBanner();
+        return;
+    }
+    if (sha256File(exe) == digest) return;  // running the published build
+
+    if (!st.settings.autoUpdate) {
+        setBanner();
+        return;
+    }
+
+    std::printf("XreeAI: downloading %s ...\n", tag.c_str());
+    HttpReq dl;
+    dl.method = "GET";
+    dl.url = assetUrl;
+    dl.headers.push_back({"User-Agent", std::string("XreeAI/") + XREE_VERSION});
+    dl.receiveTimeoutMs = 180000;
+    HttpResp body = httpRequest(dl);
+    const std::string temp = pathJoin(st.dataDir, "XreeAI.update.tmp");
+    if (body.status != 200 || body.body.empty() || !writeFileAtomic(temp, body.body)) {
+        DeleteFileW(widen(temp).c_str());
+        setBanner();
+        return;
+    }
+    if (sha256File(temp) != digest) {
+        std::printf("XreeAI: update rejected, SHA256 mismatch\n");
+        DeleteFileW(widen(temp).c_str());
+        setBanner();
+        return;
+    }
+    // Rename-aside is the only way to replace a mapped image; the new file
+    // lands at the original path and the next start deletes the .old copy.
+    if (!MoveFileExW(widen(exe).c_str(), widen(oldExe).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::printf("XreeAI: update blocked, cannot move running exe\n");
+        DeleteFileW(widen(temp).c_str());
+        setBanner();
+        return;
+    }
+    if (!MoveFileW(widen(temp).c_str(), widen(exe).c_str())) {
+        MoveFileW(widen(oldExe).c_str(), widen(exe).c_str());
+        DeleteFileW(widen(temp).c_str());
+        std::printf("XreeAI: update failed, previous exe restored\n");
+        setBanner();
+        return;
+    }
+    std::printf("XreeAI: updated on disk to %s, takes effect on next launch\n", tag.c_str());
 }
 
 
@@ -2679,6 +2771,7 @@ void appInit(AppState& st, const std::string& dataDir) {
             if (s.contains("autoStartServer") && s["autoStartServer"].is_boolean()) S.autoStartServer = s["autoStartServer"].get<bool>();
             if (s.contains("visionFallback") && s["visionFallback"].is_boolean()) S.visionFallback = s["visionFallback"].get<bool>();
             if (s.contains("runAtLogin") && s["runAtLogin"].is_boolean()) S.runAtLogin = s["runAtLogin"].get<bool>();
+            if (s.contains("autoUpdate") && s["autoUpdate"].is_boolean()) S.autoUpdate = s["autoUpdate"].get<bool>();
         }
         if (j.contains("providers") && j["providers"].is_object()) {
             for (auto& [k, v] : j["providers"].items()) {

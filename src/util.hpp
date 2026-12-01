@@ -6,6 +6,8 @@
 std::wstring widen(const std::string& s);
 std::string narrow(const std::wstring& s);
 std::string exeDir();
+std::string exePath();          // full path of the running image
+std::string sha256File(const std::string& path);  // lowercase hex, empty on failure
 std::string pathJoin(const std::string& a, const std::string& b);
 std::string readFile(const std::string& path);
 bool writeFileAtomic(const std::string& path, const std::string& data);

@@ -50,7 +50,7 @@ winget install rfhwef.XreeAI
 - **Text-to-speech** — speak replies via Speechify, keyless Google TTS fallback.
 - **Keys encrypted at rest** — saved keys are sealed with Windows DPAPI for the current user, stored as `enc:` blobs in the config.
 - **Tray + start with Windows** — a system-tray icon opens the UI or quits; optional run-at-login and a single-instance guard (a second launch raises the first window instead of starting another server).
-- **Update check** — the app checks the latest GitHub release on startup and shows a banner when a newer version exists.
+- **Silent self-update** — on startup the app hashes its own exe, pulls the latest release's SHA256 from GitHub, and if a newer build is out it downloads, verifies and swaps the exe in place. `data/` (keys, usage) is never touched. Toggle it in Settings; when it can't write the exe (e.g. read-only install dir) a banner links to the release instead.
 - **Hardened HTTP edge** — 32 KB header cap with `431`, 64 MB body cap, and a concurrency gate that sheds load above 128 in-flight connections.
 - **Self-contained** — statically linked, no runtime to install. Config is a single JSON file next to the exe.
 

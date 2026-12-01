@@ -1,6 +1,8 @@
 #pragma once
 
-#define XREE_VERSION "1.3.0"
+#ifndef XREE_VERSION
+#define XREE_VERSION "1.3.1"
+#endif
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
 <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -489,6 +491,9 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         <label class="toggle" style="margin-top:12px">
           <input type="checkbox" id="setLogin"><span class="track"></span><span class="txt">Launch XreeAI when I sign in to Windows</span>
         </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setAutoUpdate"><span class="track"></span><span class="txt">Auto-update — replace the exe with a newer release at startup (data/ and keys are kept)</span>
+        </label>
         <div class="row" style="margin-top:16px"><button class="btn" id="saveSettings">Save settings</button><span class="count" id="setMsg"></span></div>
       </div>
       <div class="card">
@@ -563,6 +568,7 @@ async function loadState() {
   $('#setWeb').checked = st.webSearch;
   $('#setVision').checked = st.visionFallback !== false;
   $('#setLogin').checked = !!st.runAtLogin;
+  $('#setAutoUpdate').checked = st.autoUpdate !== false;
   renderUpdate();
   $('#srvPort').value = st.apiPort;
   $('#srvHost').value = st.apiHost || '127.0.0.1';
@@ -1134,7 +1140,8 @@ $('#saveSettings').addEventListener('click', async () => {
     webSearch: $('#setWeb').checked,
     searchProvider: $('#setSearchProv').value,
     visionFallback: $('#setVision').checked,
-    runAtLogin: $('#setLogin').checked
+    runAtLogin: $('#setLogin').checked,
+    autoUpdate: $('#setAutoUpdate').checked
   };
   const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
