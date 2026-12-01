@@ -1,0 +1,15 @@
+# build output / binaries
+build/
+build-*/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+
+# runtime data (API keys live here)
+data/
+
+# logs / caches
+*.log
+.cache/

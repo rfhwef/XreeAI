@@ -1,0 +1,1139 @@
+#pragma once
+
+#define XREE_VERSION "1.0.0"
+
+inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#5b8cff"/><stop offset="0.55" stop-color="#7d6bff"/><stop offset="1" stop-color="#b45bff"/>
+</linearGradient></defs>
+<rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="#0b0d13" stroke="url(#g)" stroke-width="1.4"/>
+<path d="M15.5 15.5 L32.5 32.5 M32.5 15.5 L15.5 32.5" stroke="url(#g)" stroke-width="4.4" stroke-linecap="round"/>
+<circle cx="24" cy="24" r="2.3" fill="#e9edf5"/>
+</svg>)XREE_SVG";
+
+inline const char* INDEX_HTML = R"XREE_HTML(<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XreeAI</title>
+<link rel="icon" href="/logo.svg">
+<style>
+:root{
+  --bg:#07080b; --panel:#0e1015; --panel2:#12151c; --panel3:#171b24;
+  --line:#1d2230; --line2:#2a3142;
+  --text:#e9edf5; --dim:#8b95a9; --dim2:#5d677b;
+  --accent:#5b8cff; --accent2:#a45bff; --ok:#35d07f; --bad:#ff5b6a; --warn:#ffb454;
+  --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --sans: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:
+  radial-gradient(1200px 600px at 85% -10%, rgba(91,140,255,.10), transparent 60%),
+  radial-gradient(900px 500px at -10% 110%, rgba(164,91,255,.08), transparent 60%),
+  var(--bg);
+  color:var(--text);font:14px/1.5 var(--sans);overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+.hidden{display:none!important}
+::selection{background:rgba(91,140,255,.35)}
+
+header{display:flex;align-items:center;gap:22px;padding:0 22px;height:62px;
+  border-bottom:1px solid var(--line);background:rgba(10,12,17,.72);backdrop-filter:blur(14px);
+  position:relative;z-index:5}
+.brand{display:flex;align-items:center;gap:11px;user-select:none}
+.brand svg{width:32px;height:32px;filter:drop-shadow(0 0 12px rgba(91,140,255,.35))}
+.brand .name{font-weight:650;font-size:17px;letter-spacing:.2px}
+.brand .name b{background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.brand .ver{font:11px var(--mono);color:var(--dim2);border:1px solid var(--line);border-radius:20px;padding:1px 8px}
+nav.tabs{display:flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:3px}
+nav.tabs button{background:transparent;border:0;color:var(--dim);padding:7px 18px;border-radius:9px;font-weight:550;transition:.15s}
+nav.tabs button:hover{color:var(--text)}
+nav.tabs button.active{background:var(--panel3);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+.spacer{flex:1}
+.chip{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim);border:1px solid var(--line);background:var(--panel2);padding:6px 12px;border-radius:20px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--dim2);box-shadow:0 0 0 3px rgba(255,255,255,.03)}
+.dot.on{background:var(--ok);box-shadow:0 0 10px rgba(53,208,127,.55)}
+
+main{height:calc(100% - 62px);position:relative}
+.view{position:absolute;inset:0;display:none;overflow:hidden}
+.view.active{display:flex}
+
+/* ---------- chat ---------- */
+.chat-side{width:268px;flex:none;border-right:1px solid var(--line);background:rgba(11,13,19,.55);
+  padding:18px;display:flex;flex-direction:column;gap:14px;overflow-y:auto}
+.chat-side .label,.field label,.grid2 label{display:block;font-size:11px;letter-spacing:.8px;text-transform:uppercase;color:var(--dim2);margin-bottom:6px;font-weight:600}
+.seg{display:flex;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:3px}
+.seg button{flex:1;background:none;border:0;color:var(--dim);padding:7px 0;border-radius:8px;font-weight:550;font-size:13px}
+.seg button.active{background:var(--panel3);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+select,input[type=text],input[type=password],input[type=number],textarea{
+  width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:9px 11px;color:var(--text);outline:none}
+select:focus,input:focus,textarea:focus{border-color:rgba(91,140,255,.55);box-shadow:0 0 0 3px rgba(91,140,255,.12)}
+input,textarea,select{background-color:#12151c}
+input::placeholder,textarea::placeholder{color:#5d677b}
+input:-webkit-autofill,input:-webkit-autofill:hover,input:-webkit-autofill:focus,textarea:-webkit-autofill{
+  -webkit-box-shadow:0 0 0 1000px #12151c inset!important;-webkit-text-fill-color:var(--text)!important;caret-color:var(--text);transition:background-color 9999s 0s}
+.model-row{display:flex;gap:6px}
+.model-row input{flex:1;font-family:var(--mono);font-size:12.5px}
+.icon-btn{flex:none;width:38px;border:1px solid var(--line);background:var(--panel2);border-radius:9px;color:var(--dim);display:grid;place-items:center}
+.icon-btn:hover{color:var(--text);border-color:var(--line2)}
+.icon-btn svg{width:15px;height:15px}
+.range-row{display:flex;align-items:center;gap:10px}
+input[type=range]{flex:1;accent-color:var(--accent)}
+.range-val{font:12px var(--mono);color:var(--dim);width:34px;text-align:right}
+.toggle{display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none;padding:2px 0}
+.toggle input{display:none}
+.toggle .track{width:34px;height:19px;border-radius:12px;background:var(--panel3);border:1px solid var(--line2);position:relative;transition:.18s;flex:none}
+.toggle .track::after{content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:var(--dim);transition:.18s}
+.toggle input:checked + .track{background:rgba(91,140,255,.28);border-color:rgba(91,140,255,.6)}
+.toggle input:checked + .track::after{left:17px;background:var(--accent)}
+.toggle span.txt{font-size:13px;color:var(--dim)}
+.side-note{margin-top:auto;font:11.5px/1.6 var(--mono);color:var(--dim2);border-top:1px solid var(--line);padding-top:12px;word-break:break-word}
+.side-note b{color:var(--dim);font-weight:500}
+.btn{background:linear-gradient(180deg,#6a96ff,#4f7cf0);border:1px solid rgba(120,160,255,.6);color:#fff;border-radius:10px;padding:9px 18px;font-weight:600;transition:.15s;box-shadow:0 6px 18px -8px rgba(91,140,255,.7)}
+.btn:hover{filter:brightness(1.08)}
+.btn:disabled{opacity:.45;cursor:default;filter:none}
+.btn.ghost{background:var(--panel2);border:1px solid var(--line2);color:var(--dim);box-shadow:none;font-weight:550}
+.btn.ghost:hover{color:var(--text)}
+.btn.danger{background:rgba(255,91,106,.14);border-color:rgba(255,91,106,.5);color:#ff8b96;box-shadow:none}
+
+.chat-main{flex:1;display:flex;flex-direction:column;min-width:0}
+.messages{flex:1;overflow-y:auto;padding:30px 0 20px;scroll-behavior:smooth}
+.msg{max-width:860px;margin:0 auto 22px;padding:0 26px;display:flex;gap:14px}
+.avatar{flex:none;width:30px;height:30px;border-radius:9px;display:grid;place-items:center;font-size:12px;font-weight:700;
+  border:1px solid var(--line2);background:var(--panel2);color:var(--dim);margin-top:2px}
+.msg.user .avatar{background:rgba(91,140,255,.14);border-color:rgba(91,140,255,.35);color:#a9c2ff}
+.msg.assistant .avatar{background:linear-gradient(135deg,rgba(91,140,255,.24),rgba(164,91,255,.24));border-color:rgba(140,120,255,.4);color:#cdb8ff}
+.body{flex:1;min-width:0}
+.who{font-size:12px;font-weight:600;color:var(--dim);margin-bottom:5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.who .route{font:11px var(--mono);color:var(--accent);background:rgba(91,140,255,.1);border:1px solid rgba(91,140,255,.28);
+  border-radius:20px;padding:1px 9px;font-weight:500}
+.who .stat{font:11px var(--mono);color:var(--dim2)}
+.content{font-size:14.5px;line-height:1.66;word-wrap:break-word}
+.content p{margin:0 0 10px}
+.content h1,.content h2,.content h3{margin:14px 0 8px;line-height:1.3}
+.content code{font:12.5px var(--mono);background:var(--panel3);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+.content pre{font:12.5px/1.55 var(--mono);background:#0a0c11;border:1px solid var(--line);border-radius:10px;padding:13px 15px;overflow-x:auto;margin:10px 0}
+.content pre code{background:none;border:0;padding:0}
+.content a{color:#8fb2ff;text-decoration:none;border-bottom:1px solid rgba(143,178,255,.3)}
+.content blockquote{border-left:2px solid var(--line2);margin:10px 0;padding:2px 0 2px 13px;color:var(--dim)}
+.msg.user .content{color:#dfe6f2}
+.trace{font:11px/1.7 var(--mono);color:var(--dim2);margin-top:7px;display:flex;flex-direction:column;gap:1px}
+.trace .failed{color:#b96a72}
+.trace .ok{color:#4d9e74}
+.searchbox{margin-top:9px;border:1px solid var(--line);background:var(--panel2);border-radius:9px;padding:9px 12px;font-size:12px}
+.searchbox .st{color:var(--dim2);font-size:10.5px;text-transform:uppercase;letter-spacing:.8px;margin-bottom:5px}
+.searchbox a{display:block;color:#8fb2ff;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+.msg-tools{display:flex;gap:4px;margin-top:8px;opacity:0;transition:.15s}
+.msg:hover .msg-tools{opacity:1}
+.msg-tools button{background:none;border:1px solid transparent;color:var(--dim2);border-radius:6px;padding:2px 8px;font-size:11px}
+.msg-tools button:hover{color:var(--text);border-color:var(--line2)}
+.typing{display:inline-flex;gap:4px;padding:5px 0}
+.typing i{width:6px;height:6px;border-radius:50%;background:var(--dim);animation:bounce 1.1s infinite}
+.typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
+@keyframes bounce{0%,60%,100%{transform:translateY(0);opacity:.35}30%{transform:translateY(-4px);opacity:1}}
+.errorline{color:#ff8b96;font-size:13px;border:1px solid rgba(255,91,106,.32);background:rgba(255,91,106,.07);padding:9px 12px;border-radius:9px;margin-top:8px}
+
+.composer{padding:10px 26px 20px;background:linear-gradient(180deg,transparent,rgba(7,8,11,.85) 30%)}
+.composer-inner{max-width:860px;margin:0 auto}
+.composer-box{border:1px solid var(--line2);background:var(--panel);border-radius:14px;padding:10px 12px 8px;transition:.15s;box-shadow:0 12px 40px -20px rgba(0,0,0,.9)}
+.composer-box:focus-within{border-color:rgba(91,140,255,.5);box-shadow:0 0 0 3px rgba(91,140,255,.1),0 12px 40px -20px rgba(0,0,0,.9)}
+.composer textarea{width:100%;background:none;border:0;resize:none;outline:none;min-height:48px;max-height:220px;padding:6px 4px;font-size:14.5px}
+.composer-row{display:flex;align-items:center;gap:10px;padding:4px 2px 2px}
+.composer-row .hint{font-size:11px;color:var(--dim2);flex:1}
+
+/* ---------- manage ---------- */
+.page{flex:1;overflow-y:auto;padding:26px 30px 60px}
+.page-inner{max-width:1180px;margin:0 auto}
+.page-head{display:flex;align-items:center;gap:14px;margin-bottom:18px;flex-wrap:wrap}
+.search-filter{flex:1;max-width:340px;position:relative}
+.search-filter input{padding-left:34px}
+.search-filter svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--dim2)}
+.count{font-size:12px;color:var(--dim2);font-family:var(--mono)}
+.fchips{display:flex;gap:7px;flex-wrap:wrap}
+.fchip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);background:var(--panel2);border:1px solid var(--line);border-radius:20px;padding:5px 12px;cursor:pointer;transition:.15s;white-space:nowrap}
+.fchip:hover{color:var(--text);border-color:var(--line2)}
+.fchip.on{color:#0a0e16;background:var(--accent);border-color:var(--accent);font-weight:600}
+.prov-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+.prov{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:14px 15px;display:flex;flex-direction:column;gap:9px;transition:.15s}
+.prov:hover{border-color:var(--line2)}
+.prov.enabled{border-color:rgba(91,140,255,.3);background:linear-gradient(180deg,rgba(91,140,255,.045),transparent 40%),var(--panel)}
+.prov-head{display:flex;align-items:center;gap:9px}
+.pdot{width:7px;height:7px;border-radius:50%;background:var(--dim2);flex:none}
+.prov.enabled .pdot{background:var(--ok);box-shadow:0 0 8px rgba(53,208,127,.5)}
+.pname{font-weight:600;font-size:14px;flex:1;display:flex;align-items:baseline;gap:8px;min-width:0}
+.pname .pid{font:10.5px var(--mono);color:var(--dim2);font-weight:400}
+.badge{font:10px var(--mono);padding:1px 7px;border-radius:20px;border:1px solid var(--line2);color:var(--dim);text-transform:uppercase;letter-spacing:.5px}
+.badge.chat{color:#9db8ff;border-color:rgba(91,140,255,.35);background:rgba(91,140,255,.08)}
+.badge.horde{color:#c7a6ff;border-color:rgba(164,91,255,.35);background:rgba(164,91,255,.08)}
+.badge.search{color:#6fd8b0;border-color:rgba(53,208,127,.3);background:rgba(53,208,127,.07)}
+.badge.tts{color:#ffd08a;border-color:rgba(255,180,84,.3);background:rgba(255,180,84,.07)}
+.badge.vector,.badge.other{color:var(--dim2)}
+.switch{flex:none;position:relative;width:34px;height:19px;cursor:pointer}
+.switch input{display:none}
+.switch .tr{position:absolute;inset:0;border-radius:12px;background:var(--panel3);border:1px solid var(--line2);transition:.18s}
+.switch .tr::after{content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:var(--dim);transition:.18s}
+.switch input:checked + .tr{background:rgba(91,140,255,.3);border-color:rgba(91,140,255,.6)}
+.switch input:checked + .tr::after{left:17px;background:#cfe0ff}
+.prow{display:flex;gap:6px}
+.prow input{font-size:12.5px}
+.prow input.mono{font-family:var(--mono);font-size:11.5px}
+.pfoot{display:flex;align-items:center;gap:10px;font-size:11.5px;color:var(--dim2)}
+.pfoot .test{background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:4px 11px;font-size:11.5px;color:var(--dim)}
+.pfoot .test:hover{color:var(--text);border-color:var(--line2)}
+.ptest{flex:1;font:11px var(--mono);word-break:break-word}
+.ptest.ok{color:var(--ok)}
+.ptest.bad{color:var(--bad)}
+.pkeys{margin-left:auto;color:var(--accent);text-decoration:none;font-size:11.5px;white-space:nowrap}
+.pkeys:hover{text-decoration:underline}
+.eye{flex:none;width:36px;background:var(--panel2);border:1px solid var(--line);border-radius:7px;color:var(--dim2);font-size:10px}
+.eye:hover{color:var(--text)}
+.clear-key{flex:none;background:none;border:0;color:var(--dim2);font-size:11px;padding:0 4px}
+.clear-key:hover{color:var(--bad)}
+.note{font-size:11px;color:var(--dim2);line-height:1.45}
+
+/* ---------- shared cards ---------- */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:16px}
+.h2{font-size:15px;font-weight:650;margin:0 0 3px}
+.sub{font-size:12.5px;color:var(--dim);margin:0 0 14px;line-height:1.55}
+.sub code,.side-note code{font:11.5px var(--mono);background:var(--panel3);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row+.row{margin-top:12px}
+.pill{font:11px var(--mono);padding:3px 11px;border-radius:20px;border:1px solid var(--line2);color:var(--dim)}
+.pill.on{color:var(--ok);border-color:rgba(53,208,127,.4);background:rgba(53,208,127,.08)}
+.pill.off{color:var(--dim2)}
+textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
+.code-hint{font:11px var(--mono);color:var(--dim2);margin-top:8px}
+.snippet{font:12px/1.65 var(--mono);background:#0a0c11;border:1px solid var(--line);border-radius:10px;padding:15px 17px;overflow-x:auto;color:#c9d4e6;margin:0;white-space:pre}
+.stabs{display:flex;gap:4px;margin-bottom:12px;flex-wrap:wrap}
+.stabs button{background:var(--panel2);border:1px solid var(--line);color:var(--dim);border-radius:7px;padding:5px 12px;font-size:12px}
+.stabs button.active{color:var(--text);border-color:var(--line2);background:var(--panel3)}
+.endpoint{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--dim);padding:7px 0;border-bottom:1px solid var(--line)}
+.endpoint:last-child{border-bottom:0}
+.endpoint .m{color:var(--ok);font-size:10px;width:44px;flex:none}
+.endpoint code{flex:1;color:#b9c6dc;background:none;border:0;padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.copy{background:none;border:1px solid var(--line);color:var(--dim2);border-radius:6px;padding:2px 8px;font-size:10.5px}
+.copy:hover{color:var(--text)}
+.warnline{font-size:12px;color:var(--warn);margin-top:10px}
+
+/* ---------- toast ---------- */
+#toasts{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:100}
+.toast{background:var(--panel3);border:1px solid var(--line2);border-radius:10px;padding:10px 15px;font-size:12.5px;box-shadow:0 14px 34px -14px rgba(0,0,0,.85);animation:tin .18s ease;max-width:380px}
+.toast.bad{border-color:rgba(255,91,106,.45);color:#ffb3ba}
+.toast.ok{border-color:rgba(53,208,127,.4);color:#9de8c0}
+@keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+
+@media (max-width:900px){
+  .chat-side{display:none}
+  .msg{padding:0 16px}
+  .composer{padding:8px 14px 16px}
+  header{gap:12px;padding:0 14px}
+  nav.tabs button{padding:7px 12px}
+  .brand .ver{display:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 48 48" aria-hidden="true">
+      <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#5b8cff"/><stop offset=".55" stop-color="#7d6bff"/><stop offset="1" stop-color="#b45bff"/>
+      </linearGradient></defs>
+      <rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="#0b0d13" stroke="url(#lg)" stroke-width="1.4"/>
+      <path d="M15.5 15.5 L32.5 32.5 M32.5 15.5 L15.5 32.5" stroke="url(#lg)" stroke-width="4.4" stroke-linecap="round"/>
+      <circle cx="24" cy="24" r="2.3" fill="#e9edf5"/>
+    </svg>
+    <span class="name">Xree<b>AI</b></span>
+    <span class="ver" id="verChip">v1.0</span>
+  </div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="chat" class="active">Chat</button>
+    <button data-tab="manage">Manage</button>
+    <button data-tab="server">Server</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <div class="spacer"></div>
+  <div class="chip"><span class="dot" id="srvDot"></span><span id="srvChip">Server off</span></div>
+</header>
+
+<main>
+  <!-- ================= CHAT ================= -->
+  <section id="view-chat" class="view active">
+    <aside class="chat-side">
+      <div class="field">
+        <label>Routing</label>
+        <div class="seg" id="modeSeg">
+          <button data-mode="chain" class="active">Chain</button>
+          <button data-mode="direct">Direct</button>
+        </div>
+      </div>
+      <div class="field" id="directBox" style="opacity:.4;pointer-events:none">
+        <label>Provider</label>
+        <select id="providerSel"></select>
+      </div>
+      <div class="field" id="modelBox" style="opacity:.4;pointer-events:none">
+        <label>Model</label>
+        <div class="model-row">
+          <input id="modelInput" list="modelList" placeholder="model id" spellcheck="false">
+          <button class="icon-btn" id="refreshModels" title="Refresh model list">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg>
+          </button>
+          <datalist id="modelList"></datalist>
+        </div>
+      </div>
+      <div class="field">
+        <label>Temperature</label>
+        <div class="range-row"><input type="range" id="temp" min="0" max="2" step="0.05" value="0.7"><span class="range-val" id="tempVal">0.70</span></div>
+      </div>
+      <div class="field">
+        <label>Max tokens</label>
+        <input type="number" id="maxTok" min="64" max="65536" step="64" value="2048">
+      </div>
+      <label class="toggle">
+        <input type="checkbox" id="webToggle"><span class="track"></span>
+        <span class="txt">Web search grounding</span>
+      </label>
+      <button class="btn ghost" id="newChat">New chat</button>
+      <div class="side-note" id="chainPreview"></div>
+    </aside>
+    <section class="chat-main">
+      <div class="messages" id="messages"></div>
+      <div class="composer">
+        <div class="composer-inner">
+          <div class="composer-box">
+            <textarea id="input" rows="1" placeholder="Message XreeAI..."></textarea>
+            <div class="composer-row">
+              <span class="hint">Enter to send &middot; Shift+Enter newline</span>
+              <button class="btn ghost hidden" id="stopBtn">Stop</button>
+              <button class="btn" id="sendBtn">Send</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </section>
+
+  <!-- ================= MANAGE ================= -->
+  <section id="view-manage" class="view">
+    <div class="page"><div class="page-inner">
+      <div class="page-head">
+        <div class="search-filter">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input type="text" id="provFilter" placeholder="Filter providers...">
+        </div>
+        <div class="fchips" id="provFilters">
+          <button class="fchip" data-f="nocard" title="no credit card required">No credit card</button>
+          <button class="fchip" data-f="added" title="API key already saved">Already added</button>
+          <button class="fchip" data-f="enabled" title="enabled providers">Enabled</button>
+        </div>
+        <span class="count" id="provCount"></span>
+      </div>
+      <div class="prov-grid" id="provList"></div>
+    </div></div>
+  </section>
+
+  <!-- ================= SERVER ================= -->
+  <section id="view-server" class="view">
+    <div class="page"><div class="page-inner" style="max-width:900px">
+      <div class="card">
+        <div class="row" style="margin-bottom:14px">
+          <div style="flex:1">
+            <div class="h2">Local API server</div>
+            <div class="sub" style="margin:0">OpenAI- and Anthropic-compatible endpoints, routed through your chain with fallback.</div>
+          </div>
+          <span class="pill off" id="srvPill">stopped</span>
+        </div>
+        <div class="grid2">
+          <label>Port <input type="number" id="srvPort" min="1024" max="65535"></label>
+          <label>Bind address
+            <select id="srvHost">
+              <option value="127.0.0.1">127.0.0.1 — local only</option>
+              <option value="0.0.0.0">0.0.0.0 — LAN</option>
+            </select>
+          </label>
+          <label>Bearer token <input type="text" id="srvToken" placeholder="optional"></label>
+        </div>
+        <label class="toggle" style="margin-top:14px">
+          <input type="checkbox" id="srvAuto"><span class="track"></span><span class="txt">Start with XreeAI</span>
+        </label>
+        <div class="row" style="margin-top:16px">
+          <button class="btn ghost" id="srvApply">Apply</button>
+          <button class="btn" id="srvToggle">Start server</button>
+          <span class="count" id="srvMsg"></span>
+        </div>
+        <div id="srvEndpoints" style="margin-top:14px"></div>
+      </div>
+      <div class="card">
+        <div class="h2">Connect a client</div>
+        <div class="sub">Use model <code>auto</code> or <code>xree</code> to route through the chain, or <code>provider:model</code> to pin a route.</div>
+        <div class="stabs" id="snipTabs">
+          <button data-snip="openai" class="active">OpenAI / curl</button>
+          <button data-snip="python">Python (openai)</button>
+          <button data-snip="anthropic">Anthropic (claude)</button>
+          <button data-snip="js">JavaScript</button>
+        </div>
+        <pre class="snippet" id="snippet"></pre>
+      </div>
+    </div></div>
+  </section>
+
+  <!-- ================= SETTINGS ================= -->
+  <section id="view-settings" class="view">
+    <div class="page"><div class="page-inner" style="max-width:900px">
+      <div class="card">
+        <div class="h2">Fallback chain</div>
+        <div class="sub">One model per line. The app tries each in order and moves to the next when a provider fails, times out or returns nothing. A bare model name is tried across every enabled provider; <code>provider:model</code> pins one provider.</div>
+        <textarea id="chainBox" class="mono" rows="8" spellcheck="false" placeholder="deepseek-4.1-flash&#10;glm-5.3-flash&#10;groq:llama-3.3-70b-versatile"></textarea>
+        <div class="code-hint">example: openrouter:deepseek/deepseek-chat &nbsp;·&nbsp; groq:llama-3.3-70b-versatile &nbsp;·&nbsp; glm-5.3-flash</div>
+      </div>
+      <div class="card">
+        <div class="h2">Defaults</div>
+        <div class="grid2" style="margin-bottom:14px">
+          <label>Temperature <input type="number" id="setTemp" min="0" max="2" step="0.05"></label>
+          <label>Max tokens <input type="number" id="setMaxTok" min="1" max="65536"></label>
+          <label>Request timeout (ms) <input type="number" id="setTimeout" min="5000" max="600000" step="1000"></label>
+          <label>Search provider <select id="setSearchProv"></select></label>
+        </div>
+        <label style="display:block;margin-bottom:6px;font-size:11px;letter-spacing:.8px;text-transform:uppercase;color:var(--dim2);font-weight:600">System prompt</label>
+        <textarea id="setSystem" rows="4" placeholder="Optional system prompt prepended to every chat"></textarea>
+        <label class="toggle" style="margin-top:14px">
+          <input type="checkbox" id="setWeb"><span class="track"></span><span class="txt">Web search grounding on by default</span>
+        </label>
+        <div class="row" style="margin-top:16px"><button class="btn" id="saveSettings">Save settings</button><span class="count" id="setMsg"></span></div>
+      </div>
+      <div class="card">
+        <div class="h2">Storage</div>
+        <div class="sub" style="margin:0">Config and keys are stored locally at <code id="dataPath"></code></div>
+      </div>
+    </div></div>
+  </section>
+</main>
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+const S = {
+  state: null,
+  chat: [],
+  streaming: false,
+  abort: null,
+  mode: localStorage.getItem('xree.mode') || 'chain',
+  modelByProvider: {},
+  snippet: 'openai'
+};
+
+function toast(msg, kind) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (kind || '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = '.3s'; setTimeout(() => el.remove(), 320); }, 3800);
+}
+
+function md(src) {
+  if (!src) return '';
+  let s = esc(src);
+  const blocks = [];
+  s = s.replace(/```(\w*)\n?([\s\S]*?)```/g, (m, lang, code) => {
+    blocks.push('<pre><code>' + code.replace(/`/g, '&#96;') + '</code></pre>');
+    return '\u0000' + (blocks.length - 1) + '\u0000';
+  });
+  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/^### (.*)$/gm, '<h3>$1</h3>');
+  s = s.replace(/^## (.*)$/gm, '<h2>$1</h2>');
+  s = s.replace(/^# (.*)$/gm, '<h1>$1</h1>');
+  s = s.replace(/^&gt; (.*)$/gm, '<blockquote>$1</blockquote>');
+  s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/\n{2,}/g, '<br><br>').replace(/\n/g, '<br>');
+  s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => blocks[+i]);
+  return s;
+}
+
+/* ---------------- state ---------------- */
+async function loadState() {
+  const r = await fetch('/api/state');
+  S.state = await r.json();
+  const st = S.state.settings;
+  $('#verChip').textContent = 'v' + S.state.version;
+  $('#dataPath').textContent = S.state.dataDir + '\\config.json';
+
+  $('#temp').value = st.temperature; $('#tempVal').textContent = (+st.temperature).toFixed(2);
+  $('#maxTok').value = st.maxTokens;
+  $('#webToggle').checked = st.webSearch;
+  $('#setTemp').value = st.temperature;
+  $('#setMaxTok').value = st.maxTokens;
+  $('#setTimeout').value = st.requestTimeoutMs;
+  $('#setSystem').value = st.systemPrompt || '';
+  $('#setWeb').checked = st.webSearch;
+  $('#srvPort').value = st.apiPort;
+  $('#srvHost').value = st.apiHost || '127.0.0.1';
+  $('#srvToken').value = st.apiToken || '';
+  $('#srvAuto').checked = !!st.autoStartServer;
+  $('#chainBox').value = (st.chain || []).join('\n');
+  renderChainPreview();
+  renderProviders();
+  renderProviderSelect();
+  renderSearchSelect();
+  renderServer();
+  applyMode(S.mode);
+  restoreChat();
+  refreshModels();
+  try { localStorage.setItem('xree.chain', JSON.stringify(st.chain || [])); } catch (e) {}
+  const h = (location.hash || '').replace('#', '');
+  if (['chat', 'manage', 'server', 'settings'].includes(h)) activateTab(h);
+}
+
+/* ---------------- chat ---------------- */
+function applyMode(mode) {
+  S.mode = mode;
+  localStorage.setItem('xree.mode', mode);
+  $$('#modeSeg button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  const direct = mode === 'direct';
+  $('#directBox').style.opacity = direct ? '1' : '.4';
+  $('#directBox').style.pointerEvents = direct ? 'auto' : 'none';
+  $('#modelBox').style.opacity = direct ? '1' : '.4';
+  $('#modelBox').style.pointerEvents = direct ? 'auto' : 'none';
+  refreshModels();
+}
+
+function renderChainPreview() {
+  const chain = ($('#chainBox').value || '').split('\n').map(s => s.trim()).filter(Boolean);
+  const el = $('#chainPreview');
+  if (!chain.length) {
+    el.innerHTML = '<b>chain empty</b><br>Using the selected provider/model directly. Add models in Settings.';
+  } else {
+    el.innerHTML = '<b>chain ' + chain.length + '</b><br>' + chain.map((c, i) => (i ? '&#8594; ' : '') + esc(c)).join('<br>');
+  }
+}
+
+function renderProviderSelect() {
+  const sel = $('#providerSel');
+  const keep = sel.value;
+  const chats = S.state.providers.filter(p => (p.kind === 'chat' || p.kind === 'horde') && p.enabled);
+  sel.innerHTML = '';
+  if (!chats.length) {
+    const o = document.createElement('option');
+    o.value = ''; o.textContent = 'no provider enabled';
+    sel.appendChild(o);
+    return;
+  }
+  for (const p of chats) {
+    const o = document.createElement('option');
+    o.value = p.id; o.textContent = p.name;
+    sel.appendChild(o);
+  }
+  const last = keep || S.state.settings.lastProvider;
+  if (last && chats.some(p => p.id === last)) sel.value = last;
+  const lastModel = S.state.settings.lastModel;
+  if (lastModel) $('#modelInput').value = lastModel;
+}
+
+async function refreshModels() {
+  const dl = $('#modelList');
+  if (!S.state) return;
+  let url = '/api/models?provider=all';
+  if (S.mode === 'direct') {
+    const p = $('#providerSel').value;
+    if (!p) { dl.innerHTML = ''; return; }
+    url = '/api/models?provider=' + encodeURIComponent(p);
+  }
+  try {
+    const r = await fetch(url);
+    const j = await r.json();
+    const models = j.models || [];
+    S.modelByProvider[url] = models;
+    dl.innerHTML = '';
+    const seen = new Set();
+    for (const m of models) {
+      const id = typeof m === 'string' ? m : m.id;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const o = document.createElement('option');
+      o.value = id;
+      dl.appendChild(o);
+    }
+  } catch (e) { /* keep previous */ }
+}
+
+function msgEl(msg) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + msg.role;
+  el.innerHTML =
+    '<div class="avatar">' + (msg.role === 'user' ? 'YOU' : 'X') + '</div>' +
+    '<div class="body">' +
+      '<div class="who">' + (msg.role === 'user' ? 'You' : 'XreeAI') +
+        '<span class="stat"></span><span class="route hidden"></span>' +
+      '</div>' +
+      '<div class="content"></div>' +
+      '<div class="trace hidden"></div>' +
+      '<div class="tools"></div>' +
+      '<div class="msg-tools"></div>' +
+    '</div>';
+  return el;
+}
+
+function paintMsg(el, msg) {
+  const content = el.querySelector('.content');
+  const tools = el.querySelector('.tools');
+  if (msg.role === 'user') {
+    content.innerHTML = md(msg.content);
+    return;
+  }
+  if (!msg.content) {
+    content.innerHTML = '<div class="typing"><i></i><i></i><i></i></div>';
+  } else {
+    content.innerHTML = md(msg.content);
+  }
+  const route = el.querySelector('.route');
+  if (msg.route) {
+    route.classList.remove('hidden');
+    route.textContent = msg.route;
+  }
+  const stat = el.querySelector('.stat');
+  if (msg.meta && msg.meta.chars) stat.textContent = msg.meta.chars + ' chars';
+  const trace = el.querySelector('.trace');
+  if (msg.trace && msg.trace.length) {
+    trace.classList.remove('hidden');
+    trace.innerHTML = msg.trace.map(t => '<span class="' + (t.ok ? 'ok' : 'failed') + '">' + esc(t.text) + '</span>').join('');
+  }
+  if (msg.sources && msg.sources.length) {
+    const box = document.createElement('div');
+    box.className = 'searchbox';
+    box.innerHTML = '<div class="st">web sources</div>' +
+      msg.sources.map((r, i) => '<a href="' + esc(r.url) + '" target="_blank" rel="noopener">[' + (i + 1) + '] ' + esc(r.title) + '</a>').join('');
+    const old = el.querySelector('.searchbox');
+    if (old) old.remove();
+    el.querySelector('.body').insertBefore(box, el.querySelector('.msg-tools'));
+  }
+  const mt = el.querySelector('.msg-tools');
+  if (mt && !mt.dataset.init) {
+    mt.dataset.init = '1';
+    mt.innerHTML = '<button data-act="copy">copy</button>' +
+      '<button data-act="speak">speak</button>' +
+      '<button data-act="retry">retry</button>';
+  }
+}
+
+function addMsgEl(msg) {
+  const el = msgEl(msg);
+  el._msg = msg;
+  paintMsg(el, msg);
+  $('#messages').appendChild(el);
+  scrollDown(true);
+  return el;
+}
+
+function scrollDown(force) {
+  const m = $('#messages');
+  const near = m.scrollHeight - m.scrollTop - m.clientHeight < 140;
+  if (force || near) m.scrollTop = m.scrollHeight;
+}
+
+let renderQueued = false;
+function queuePaint(el, msg) {
+  if (renderQueued) return;
+  renderQueued = true;
+  setTimeout(() => { renderQueued = false; paintMsg(el, msg); scrollDown(false); }, 70);
+}
+
+function restoreChat() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('xree.chat') || '[]');
+    if (Array.isArray(saved) && saved.length) {
+      S.chat = saved;
+      $('#messages').innerHTML = '';
+      for (const m of S.chat) addMsgEl(m);
+    } else {
+      welcome();
+    }
+  } catch (e) { welcome(); }
+}
+
+function saveChat() {
+  try { localStorage.setItem('xree.chat', JSON.stringify(S.chat.slice(-60))); } catch (e) {}
+}
+
+function welcome() {
+  const el = document.createElement('div');
+  el.className = 'msg assistant';
+  el.innerHTML = '<div class="avatar">X</div><div class="body"><div class="who">XreeAI</div>' +
+    '<div class="content"><p>Ready. Pick a provider in <b>Manage</b>, set a fallback chain in <b>Settings</b>, then talk — XreeAI routes each request through the chain until one answers.</p>' +
+    '<p style="color:var(--dim);font-size:13px">Chain mode tries your models in order across every enabled provider. Direct mode pins one provider and model.</p></div></div>';
+  $('#messages').appendChild(el);
+}
+
+async function send() {
+  if (S.streaming) return;
+  const input = $('#input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = ''; input.style.height = 'auto';
+  const userMsg = { role: 'user', content: text };
+  S.chat.push(userMsg);
+  addMsgEl(userMsg);
+
+  const asst = { role: 'assistant', content: '', route: null, trace: [], sources: null, meta: {} };
+  S.chat.push(asst);
+  const el = addMsgEl(asst);
+
+  S.streaming = true;
+  S.abort = new AbortController();
+  $('#sendBtn').disabled = true;
+  $('#stopBtn').classList.remove('hidden');
+
+  const body = {
+    messages: S.chat.slice(0, -1).map(m => ({ role: m.role, content: m.content })),
+    provider: $('#providerSel').value,
+    model: $('#modelInput').value.trim(),
+    chainMode: S.mode === 'chain',
+    temperature: +$('#temp').value,
+    maxTokens: +$('#maxTok').value,
+    webSearch: $('#webToggle').checked
+  };
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: S.abort.signal
+    });
+    if (!res.ok || !res.body) {
+      asst.content = 'Request failed (HTTP ' + res.status + ').';
+      paintMsg(el, asst);
+    } else {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            let ev;
+            try { ev = JSON.parse(line.slice(5)); } catch (e) { continue; }
+            onChatEvent(ev, asst, el);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      asst.content = (asst.content ? asst.content + '\n\n' : '') + '_connection error: ' + e.message + '_';
+      paintMsg(el, asst);
+    }
+  } finally {
+    S.streaming = false;
+    S.abort = null;
+    $('#sendBtn').disabled = false;
+    $('#stopBtn').classList.add('hidden');
+    if (!asst.content) { asst.content = '_stopped._'; }
+    paintMsg(el, asst);
+    scrollDown(false);
+    saveChat();
+  }
+}
+
+function onChatEvent(ev, asst, el) {
+  if (ev.type === 'attempt') {
+    if (!asst.trace) asst.trace = [];
+    asst.trace.push({ ok: true, text: 'trying ' + ev.provider + ' / ' + (ev.model || 'auto') + '  (' + ev.attempt + '/' + ev.total + ')' });
+    paintMsg(el, asst);
+  } else if (ev.type === 'route') {
+    asst.route = ev.provider + (ev.model ? ' · ' + ev.model : '');
+    paintMsg(el, asst);
+  } else if (ev.type === 'token') {
+    asst.content += ev.v;
+    queuePaint(el, asst);
+  } else if (ev.type === 'fail') {
+    if (!asst.trace) asst.trace = [];
+    asst.trace.push({ ok: false, text: 'failed ' + ev.provider + (ev.model ? ' / ' + ev.model : '') + ' — ' + (ev.error || 'error') });
+    paintMsg(el, asst);
+  } else if (ev.type === 'search') {
+    if (ev.results) { asst.sources = ev.results; paintMsg(el, asst); }
+    else if (ev.error) { asst.trace = asst.trace || []; asst.trace.push({ ok: false, text: 'search: ' + ev.error }); paintMsg(el, asst); }
+  } else if (ev.type === 'done') {
+    asst.meta = { chars: ev.chars };
+    if (ev.provider) asst.route = ev.provider + (ev.model ? ' · ' + ev.model : '');
+    paintMsg(el, asst);
+  } else if (ev.type === 'error') {
+    if (!asst.trace) asst.trace = [];
+    asst.trace.push({ ok: false, text: ev.message });
+    asst.content = asst.content || '_No route completed._';
+    paintMsg(el, asst);
+  }
+}
+
+$('#sendBtn').addEventListener('click', send);
+$('#stopBtn').addEventListener('click', () => { if (S.abort) S.abort.abort(); });
+$('#input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$('#input').addEventListener('input', function () {
+  this.style.height = 'auto';
+  this.style.height = Math.min(this.scrollHeight, 220) + 'px';
+});
+$('#newChat').addEventListener('click', () => {
+  S.chat = [];
+  $('#messages').innerHTML = '';
+  welcome();
+  saveChat();
+});
+$('#temp').addEventListener('input', e => { $('#tempVal').textContent = (+e.target.value).toFixed(2); });
+$$('#modeSeg button').forEach(b => b.addEventListener('click', () => applyMode(b.dataset.mode)));
+$('#providerSel').addEventListener('change', refreshModels);
+$('#refreshModels').addEventListener('click', () => { refreshModels(); toast('Model list refreshed', 'ok'); });
+
+$('#messages').addEventListener('click', async e => {
+  const btn = e.target.closest('.msg-tools button');
+  if (!btn) return;
+  const msgElx = btn.closest('.msg');
+  const msg = msgElx._msg;
+  if (!msg) return;
+  const idx = S.chat.indexOf(msg);
+  if (btn.dataset.act === 'copy') {
+    try { await navigator.clipboard.writeText(msg.content); toast('Copied', 'ok'); } catch (e) { toast('Copy failed', 'bad'); }
+  } else if (btn.dataset.act === 'speak') {
+    btn.disabled = true; btn.textContent = 'speech...';
+    try {
+      const r = await fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: msg.content }) });
+      const ct = r.headers.get('content-type') || '';
+      if (ct.includes('audio')) {
+        const blob = await r.blob();
+        new Audio(URL.createObjectURL(blob)).play();
+      } else {
+        const j = await r.json();
+        toast(j.error || 'TTS unavailable', 'bad');
+      }
+    } catch (e) { toast('TTS failed', 'bad'); }
+    btn.disabled = false; btn.textContent = 'speak';
+  } else if (btn.dataset.act === 'retry') {
+    const prevUser = [...S.chat].slice(0, idx).reverse().find(m => m.role === 'user');
+    if (prevUser) { $('#input').value = prevUser.content; send(); }
+  }
+});
+
+/* ---------------- manage ---------------- */
+function renderProviders() {
+  const list = $('#provList');
+  const q = $('#provFilter').value.trim().toLowerCase();
+  const filters = new Set($$('#provFilters .fchip.on').map(b => b.dataset.f));
+  const noCard = filters.has('nocard');
+  list.innerHTML = '';
+  let shown = 0, enabled = 0;
+  for (const p of S.state.providers) {
+    if (p.enabled) enabled++;
+    if (filters.has('enabled') && !p.enabled) continue;
+    if (filters.has('added') && !p.keySet) continue;
+    if (noCard && /card/i.test(p.note || '')) continue;
+    if (q && !(p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q))) continue;
+    shown++;
+    const card = document.createElement('div');
+    card.className = 'prov' + (p.enabled ? ' enabled' : '');
+    card.dataset.id = p.id;
+    const hasTpl = (p.base || '').includes('{account_id}');
+    card.innerHTML =
+      '<div class="prov-head">' +
+        '<span class="pdot"></span>' +
+        '<span class="pname">' + esc(p.name) + ' <span class="pid">' + esc(p.id) + '</span></span>' +
+        '<span class="badge ' + esc(p.kind) + '">' + esc(p.kind) + '</span>' +
+        '<label class="switch"><input type="checkbox" class="en"' + (p.enabled ? ' checked' : '') + '><span class="tr"></span></label>' +
+      '</div>' +
+      '<div class="prow">' +
+        '<input class="pkey" type="password" autocomplete="new-password" placeholder="' + (p.keySet ? 'key saved (' + esc(p.keyHint) + ')' : 'API key') + '">' +
+        '<button class="eye">show</button>' + (p.keySet ? '<button class="clear-key">clear</button>' : '') +
+      '</div>' +
+      '<div class="prow"><input class="pbase mono" spellcheck="false" placeholder="' + esc(p.base || 'base url — endpoint not preset') + '" value="' + esc(p.baseOverride || '') + '"></div>' +
+      (hasTpl ? '<div class="prow"><input class="pextra" spellcheck="false" placeholder="Cloudflare account ID" value="' + esc(p.extra || '') + '"></div>' : '') +
+      '<div class="pfoot"><button class="test">Test</button><span class="ptest"></span>' +
+        (p.keysUrl ? '<a class="pkeys" href="' + esc(p.keysUrl) + '" target="_blank" rel="noopener">get key</a>' : '') +
+      '</div>' +
+      (p.note ? '<div class="note">' + esc(p.note) + '</div>' : '');
+    list.appendChild(card);
+  }
+  $('#provCount').textContent = shown + ' / ' + S.state.providers.length + ' providers · ' + enabled + ' enabled';
+}
+
+async function saveProvider(id, patch) {
+  const r = await fetch('/api/provider', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ id }, patch)) });
+  const j = await r.json();
+  if (!j.ok) toast(j.error || 'save failed', 'bad');
+  return j;
+}
+
+$('#provList').addEventListener('change', async e => {
+  const card = e.target.closest('.prov');
+  if (!card) return;
+  const id = card.dataset.id;
+  if (e.target.classList.contains('en')) {
+    await saveProvider(id, { enabled: e.target.checked });
+    await loadState();
+  } else if (e.target.classList.contains('pkey')) {
+    const v = e.target.value.trim();
+    if (v) {
+      await saveProvider(id, { key: v });
+      toast('key saved · ' + id, 'ok');
+      e.target.value = '';
+      await loadState();
+    }
+  } else if (e.target.classList.contains('pbase')) {
+    await saveProvider(id, { base: e.target.value.trim() });
+    toast('base url updated · ' + id, 'ok');
+  } else if (e.target.classList.contains('pextra')) {
+    await saveProvider(id, { extra: e.target.value.trim() });
+    toast('account id saved · ' + id, 'ok');
+  }
+});
+$('#provList').addEventListener('click', async e => {
+  const card = e.target.closest('.prov');
+  if (!card) return;
+  const id = card.dataset.id;
+  if (e.target.classList.contains('eye')) {
+    const inp = card.querySelector('.pkey');
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+    e.target.textContent = inp.type === 'password' ? 'show' : 'hide';
+  } else if (e.target.classList.contains('clear-key')) {
+    await saveProvider(id, { key: '' });
+    toast('key cleared · ' + id);
+    await loadState();
+  } else if (e.target.classList.contains('test')) {
+    const out = card.querySelector('.ptest');
+    out.className = 'ptest'; out.textContent = 'testing…';
+    const btn = e.target; btn.disabled = true;
+    try {
+      const r = await fetch('/api/provider/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+      const j = await r.json();
+      if (j.ok) {
+        out.className = 'ptest ok';
+        out.textContent = j.models ? (j.models + ' models · ' + (j.sample || []).slice(0, 3).join(', ')) : (j.note || 'ok');
+      } else {
+        out.className = 'ptest bad';
+        out.textContent = j.error || 'failed';
+      }
+    } catch (err) {
+      out.className = 'ptest bad'; out.textContent = 'request failed';
+    }
+    btn.disabled = false;
+  }
+});
+$('#provFilter').addEventListener('input', renderProviders);
+$$('#provFilters .fchip').forEach(b => b.addEventListener('click', () => { b.classList.toggle('on'); renderProviders(); }));
+
+/* ---------------- settings ---------------- */
+function renderSearchSelect() {
+  const sel = $('#setSearchProv');
+  sel.innerHTML = '<option value="">auto (first configured)</option>';
+  for (const p of S.state.providers) {
+    if (p.kind !== 'search') continue;
+    const o = document.createElement('option');
+    o.value = p.id; o.textContent = p.name + (p.keySet || p.keyless ? '' : ' — no key');
+    sel.appendChild(o);
+  }
+  sel.value = S.state.settings.searchProvider || '';
+}
+
+$('#chainBox').addEventListener('input', renderChainPreview);
+$('#saveSettings').addEventListener('click', async () => {
+  const chain = $('#chainBox').value.split('\n').map(s => s.trim()).filter(Boolean);
+  const body = {
+    chain,
+    temperature: +$('#setTemp').value,
+    maxTokens: +$('#setMaxTok').value,
+    requestTimeoutMs: +$('#setTimeout').value,
+    systemPrompt: $('#setSystem').value,
+    webSearch: $('#setWeb').checked,
+    searchProvider: $('#setSearchProv').value
+  };
+  const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (j.ok) {
+    toast('settings saved', 'ok');
+    S.state.settings = j.settings;
+    $('#temp').value = j.settings.temperature;
+    $('#tempVal').textContent = (+j.settings.temperature).toFixed(2);
+    $('#maxTok').value = j.settings.maxTokens;
+    $('#webToggle').checked = j.settings.webSearch;
+    renderChainPreview();
+    refreshModels();
+  } else toast('save failed', 'bad');
+});
+
+/* ---------------- server ---------------- */
+function renderServer() {
+  if (!S.state) return;
+  const st = S.state.settings;
+  const running = S.state.apiRunning;
+  $('#srvPill').textContent = running ? 'running' : 'stopped';
+  $('#srvPill').className = 'pill ' + (running ? 'on' : 'off');
+  $('#srvToggle').textContent = running ? 'Stop server' : 'Start server';
+  $('#srvToggle').className = 'btn' + (running ? ' danger' : '');
+  $('#srvDot').className = 'dot' + (running ? ' on' : '');
+  $('#srvChip').textContent = running ? 'API on :' + st.apiPort : 'Server off';
+  const ep = $('#srvEndpoints');
+  if (running) {
+    const host = st.apiHost === '0.0.0.0' ? '127.0.0.1' : st.apiHost;
+    const base = 'http://' + host + ':' + st.apiPort;
+    ep.innerHTML =
+      epRow('POST', base + '/v1/chat/completions') +
+      epRow('GET', base + '/v1/models') +
+      epRow('POST', base + '/v1/messages');
+  } else {
+    ep.innerHTML = '<div class="note">Start the server to expose OpenAI (<code>/v1/chat/completions</code>) and Anthropic (<code>/v1/messages</code>) compatible endpoints.</div>';
+  }
+  renderSnippet();
+}
+function epRow(m, u) {
+  return '<div class="endpoint"><span class="m">' + m + '</span><code>' + esc(u) + '</code><button class="copy" data-copy="' + esc(u) + '">copy</button></div>';
+}
+document.addEventListener('click', async e => {
+  const c = e.target.closest('[data-copy]');
+  if (!c) return;
+  try { await navigator.clipboard.writeText(c.dataset.copy); toast('Copied', 'ok'); } catch (err) {}
+});
+
+$('#srvApply').addEventListener('click', async () => {
+  const body = {
+    apiPort: +$('#srvPort').value,
+    apiHost: $('#srvHost').value,
+    apiToken: $('#srvToken').value.trim(),
+    autoStartServer: $('#srvAuto').checked
+  };
+  $('#srvMsg').textContent = 'applying…';
+  const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  $('#srvMsg').textContent = j.serverRestarted ? 'restarted on new port' : 'applied';
+  if (j.serverError) toast(j.serverError, 'bad');
+  await refreshState();
+});
+$('#srvToggle').addEventListener('click', async () => {
+  const running = S.state.apiRunning;
+  $('#srvMsg').textContent = running ? 'stopping…' : 'starting…';
+  const r = await fetch('/api/server', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: running ? 'stop' : 'start' }) });
+  const j = await r.json();
+  if (!j.ok) toast(j.error || 'server error', 'bad');
+  $('#srvMsg').textContent = '';
+  await refreshState();
+});
+
+async function refreshState() {
+  const r = await fetch('/api/state');
+  S.state = await r.json();
+  renderServer();
+  renderProviders();
+  renderProviderSelect();
+  renderSearchSelect();
+}
+
+function renderSnippet() {
+  const st = S.state.settings;
+  const host = st.apiHost === '0.0.0.0' ? '127.0.0.1' : st.apiHost;
+  const base = 'http://' + host + ':' + st.apiPort;
+  const token = st.apiToken || 'xree-local';
+  const snips = {
+    openai: 'curl ' + base + '/v1/chat/completions \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -H "Authorization: Bearer ' + token + '" \\\n' +
+      '  -d \'{\n' +
+      '    "model": "auto",\n' +
+      '    "messages": [{"role": "user", "content": "Explain fallback routing in one paragraph."}],\n' +
+      '    "stream": true\n' +
+      '  }\'',
+    python: 'from openai import OpenAI\n\n' +
+      'client = OpenAI(\n' +
+      '    base_url="' + base + '/v1",\n' +
+      '    api_key="' + token + '",\n' +
+      ')\n\n' +
+      'resp = client.chat.completions.create(\n' +
+      '    model="auto",  # or "groq:llama-3.3-70b-versatile"\n' +
+      '    messages=[{"role": "user", "content": "hello"}],\n' +
+      ')\n' +
+      'print(resp.choices[0].message.content)',
+    anthropic: 'from anthropic import Anthropic\n\n' +
+      'client = Anthropic(\n' +
+      '    base_url="' + base + '",\n' +
+      '    api_key="' + token + '",\n' +
+      ')\n\n' +
+      'msg = client.messages.create(\n' +
+      '    model="auto",\n' +
+      '    max_tokens=1024,\n' +
+      '    messages=[{"role": "user", "content": "hello"}],\n' +
+      ')\n' +
+      'print(msg.content[0].text)',
+    js: 'const res = await fetch("' + base + '/v1/chat/completions", {\n' +
+      '  method: "POST",\n' +
+      '  headers: {\n' +
+      '    "Content-Type": "application/json",\n' +
+      '    "Authorization": "Bearer ' + token + '"\n' +
+      '  },\n' +
+      '  body: JSON.stringify({\n' +
+      '    model: "auto",\n' +
+      '    messages: [{ role: "user", content: "hello" }]\n' +
+      '  })\n' +
+      '});\n' +
+      'const data = await res.json();\n' +
+      'console.log(data.choices[0].message.content);'
+  };
+  $('#snippet').textContent = snips[S.snippet];
+}
+$('#snipTabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-snip]');
+  if (!b) return;
+  S.snippet = b.dataset.snip;
+  $$('#snipTabs button').forEach(x => x.classList.toggle('active', x === b));
+  renderSnippet();
+});
+$('#srvPort').addEventListener('input', renderSnippet);
+$('#srvToken').addEventListener('input', renderSnippet);
+
+/* ---------------- tabs ---------------- */
+function activateTab(name) {
+  $$('#tabs button').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
+  $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
+  if (name === 'server') refreshState();
+  if (name === 'settings') renderChainPreview();
+}
+$('#tabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-tab]');
+  if (!b) return;
+  location.hash = b.dataset.tab;
+  activateTab(b.dataset.tab);
+});
+
+function updateHeaderStatus() {
+  if (!S.state) return;
+  $('#srvDot').className = 'dot' + (S.state.apiRunning ? ' on' : '');
+  $('#srvChip').textContent = S.state.apiRunning ? 'API on :' + S.state.settings.apiPort : 'Server off';
+}
+
+loadState().catch(err => {
+  document.body.innerHTML = '<div style="padding:40px;font-family:monospace;color:#ff8b96">Failed to load XreeAI state: ' + esc(err.message) + '</div>';
+});
+setInterval(async () => {
+  if (!S.state) return;
+  try {
+    const r = await fetch('/api/server/status');
+    const j = await r.json();
+    if (S.state.apiRunning !== j.running) {
+      S.state.apiRunning = j.running;
+      updateHeaderStatus();
+      if ($('#view-server').classList.contains('active')) renderServer();
+    }
+  } catch (e) {}
+}, 10000);
+</script>
+</body>
+</html>)XREE_HTML";
