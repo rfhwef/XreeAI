@@ -8,6 +8,26 @@ Point it at any model, and if that model or provider fails it silently moves dow
 
 ---
 
+## Install
+
+Windows 10/11 x64. No runtime, no dependencies — the installer pulls the latest release and drops a single exe.
+
+PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/rfhwef/XreeAI/main/install.ps1 | iex
+```
+
+cmd:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/rfhwef/XreeAI/main/install.ps1 | iex"
+```
+
+Installs to `%LOCALAPPDATA%\XreeAI`, adds Desktop and Start Menu shortcuts, and launches the app. Run the script directly for options: `-Version 1.1.0`, `-InstallDir <path>`, `-NoLaunch`, `-NoShortcuts`.
+
+---
+
 ## Features
 
 - **79 providers** — free tiers, trials and relays. 67 chat/LLM, 7 web-search, TTS, vector and special providers.
@@ -100,6 +120,9 @@ In the **Server** tab, set host/port (default `127.0.0.1:8789`), optionally a be
 | `POST /v1/chat/completions` | OpenAI chat (stream + non-stream) |
 | `POST /v1/messages` | Anthropic messages (stream + non-stream) |
 | `POST /v1/messages/count_tokens` | token estimate |
+| `POST /v1/embeddings` | embeddings — forwarded to chain providers, `provider:model` pins one |
+| `POST /v1/images/generations` | image generation — keyless via Pollinations, or pin a provider with `model` |
+| `POST /v1/audio/speech` | text-to-speech — Speechify when a key is saved, else keyless Google TTS |
 | `GET /v1/models` | chain entries + cached provider models |
 | `GET /health` | liveness |
 

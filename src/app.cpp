@@ -1479,6 +1479,267 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
     resp.end();
 }
 
+struct ApiPass {
+    bool ok = false;
+    int status = 0;
+    std::string body, contentType, provider, model, error;
+};
+
+// Posts the body to <provider base><suffix> along the chain until one answers 2xx.
+ApiPass passThrough(AppState& st, const std::string& suffix, json body,
+                    const std::string& forcedProvider, const std::string& forcedModel) {
+    ApiPass out;
+    std::vector<std::string> chain;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        chain = st.settings.chain;
+    }
+    auto cands = resolveCandidates(st, chain, forcedProvider, forcedModel);
+    std::string errs;
+    for (auto& c : cands) {
+        Provider p;
+        if (!findAnyProvider(st, c.provider, p) || p.api != "openai") continue;
+        ProviderCfg cfg = providerCfg(st, p.id);
+        if (cfg.key.empty() && !p.keyless) continue;
+        std::string berr;
+        std::string base = providerBase(p, cfg, berr);
+        if (base.empty()) {
+            errs += c.provider + ": " + berr + "; ";
+            continue;
+        }
+        json b = body;
+        if (b.contains("model") && (!b["model"].is_string() || b["model"].get<std::string>() == "auto")) b.erase("model");
+        if (!c.model.empty() && c.model != "auto") b["model"] = c.model;
+        HttpReq r;
+        r.method = "POST";
+        r.url = base + suffix;
+        r.headers.push_back({"Content-Type", "application/json"});
+        applyAuth(r, p, cfg);
+        r.body = b.dump();
+        r.receiveTimeoutMs = 180000;
+        HttpResp hr = httpRequest(r);
+        if (hr.status >= 200 && hr.status < 300) {
+            out.ok = true;
+            out.status = hr.status;
+            out.body = hr.body;
+            out.contentType = hr.headers.count("content-type") ? hr.headers.at("content-type") : "application/json";
+            out.provider = p.id;
+            out.model = c.model;
+            return out;
+        }
+        errs += c.provider + " HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body) + "; ";
+    }
+    out.error = errs.empty() ? "no provider with a saved key supports this endpoint" : trim(errs);
+    return out;
+}
+
+void handleEmbeddings(AppState& st, const HttpRequest& req, HttpResponse& resp) {
+    json in = json::parse(req.body);
+    if (!in.contains("input")) {
+        resp.sendJson(400, errBody("input is required").dump());
+        return;
+    }
+    std::string modelIn = in.value("model", std::string(""));
+    ApiRoute route = resolveApiModel(st, modelIn);
+    ApiPass r = passThrough(st, "/embeddings", in, route.forcedProvider, route.forcedModel);
+    if (!r.ok) {
+        resp.sendJson(502, errBody("embeddings: " + r.error).dump());
+        return;
+    }
+    try {
+        json out = json::parse(r.body);
+        out["xree_route"] = json{{"provider", r.provider}, {"model", r.model}};
+        resp.sendJson(200, out.dump());
+    } catch (...) {
+        resp.sendJson(502, errBody("provider returned a non-JSON embeddings response").dump());
+    }
+}
+
+bool parseImageSize(const std::string& s, int& w, int& h) {
+    size_t x = s.find('x');
+    if (x == std::string::npos) return false;
+    try {
+        w = std::stoi(s.substr(0, x));
+        h = std::stoi(s.substr(x + 1));
+    } catch (...) {
+        return false;
+    }
+    return w >= 64 && h >= 64 && w <= 2048 && h <= 2048;
+}
+
+void handleImagesGenerations(AppState& st, const HttpRequest& req, HttpResponse& resp) {
+    json in = json::parse(req.body);
+    std::string prompt = trim(in.value("prompt", std::string("")));
+    if (prompt.empty()) {
+        resp.sendJson(400, errBody("prompt is required").dump());
+        return;
+    }
+    std::string modelIn = in.value("model", std::string(""));
+    ApiRoute route = resolveApiModel(st, modelIn);
+    if (!route.forcedProvider.empty()) {
+        ApiPass r = passThrough(st, "/images/generations", in, route.forcedProvider, route.forcedModel);
+        if (!r.ok) {
+            resp.sendJson(502, errBody("images: " + r.error).dump());
+            return;
+        }
+        resp.send(200, "application/json", r.body);
+        return;
+    }
+    int w = 1024, h = 1024;
+    if (in.contains("size") && in["size"].is_string()) {
+        int pw = 0, ph = 0;
+        if (parseImageSize(in["size"].get<std::string>(), pw, ph)) {
+            w = pw;
+            h = ph;
+        }
+    }
+    int n = 1;
+    if (in.contains("n") && in["n"].is_number()) n = std::clamp(in["n"].get<int>(), 1, 4);
+    std::string fmt = in.value("response_format", std::string("b64_json"));
+    std::string model = (modelIn.empty() || modelIn == "auto") ? "flux" : modelIn;
+    // Pollinations validates seed as int32; epoch-ms overflows it.
+    int64_t baseSeed = (nowMs() & 0x7FFFFFFF);
+    json data = json::array();
+    for (int i = 0; i < n; ++i) {
+        std::string url = "https://image.pollinations.ai/prompt/" + urlEncode(prompt) +
+                          "?width=" + std::to_string(w) + "&height=" + std::to_string(h) +
+                          "&nologo=true&seed=" + std::to_string(baseSeed + i);
+        if (model != "flux") url += "&model=" + urlEncode(model);
+        if (fmt == "url") {
+            data.push_back(json{{"url", url}, {"revised_prompt", prompt}});
+            continue;
+        }
+        HttpReq r;
+        r.method = "GET";
+        r.url = url;
+        r.receiveTimeoutMs = 180000;
+        HttpResp hr = httpRequest(r);
+        if (hr.status != 200 || hr.body.empty()) {
+            resp.sendJson(502, errBody("image generation failed via pollinations: HTTP " + std::to_string(hr.status) + " " +
+                                       extractApiError(hr.body) + (hr.error.empty() ? "" : " " + hr.error))
+                                       .dump());
+            return;
+        }
+        data.push_back(json{{"b64_json", base64Encode(hr.body)}, {"revised_prompt", prompt}});
+    }
+    resp.sendJson(200, json{{"created", nowMs() / 1000},
+                            {"data", data},
+                            {"xree_route", json{{"provider", "pollinations"}, {"model", model}}}}
+                            .dump());
+}
+
+std::string speechifyVoice(const std::string& v) {
+    if (v.empty() || v == "alloy" || v == "onyx") return "henry";
+    if (v == "echo") return "brian";
+    if (v == "fable" || v == "nova" || v == "shimmer") return "kristy";
+    return v;
+}
+
+// Google's translate TTS caps a request near 200 chars; split on sentence breaks, then hard-wrap.
+std::vector<std::string> ttsChunks(const std::string& text) {
+    std::vector<std::string> out;
+    std::string cur;
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t end = text.size();
+        size_t cut = std::string::npos;
+        if (i + 190 < text.size()) {
+            for (size_t j = i + 190; j > i + 60; --j) {
+                char c = text[j];
+                if (c == '.' || c == '!' || c == '?' || c == ';' || c == '\n') {
+                    cut = j + 1;
+                    break;
+                }
+            }
+            if (cut == std::string::npos) {
+                cut = i + 190;
+                while (cut > i && (text[cut] & 0xC0) == 0x80) --cut;
+            }
+            end = cut;
+        }
+        cur = trim(text.substr(i, end - i));
+        if (!cur.empty()) out.push_back(cur);
+        i = end;
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t')) ++i;
+    }
+    return out;
+}
+
+void handleAudioSpeech(AppState& st, const HttpRequest& req, HttpResponse& resp) {
+    json in = json::parse(req.body);
+    std::string input = trim(in.value("input", std::string("")));
+    if (input.empty()) {
+        resp.sendJson(400, errBody("input is required").dump());
+        return;
+    }
+    if (input.size() > 4096) {
+        resp.sendJson(400, errBody("input exceeds 4096 characters").dump());
+        return;
+    }
+    std::string modelIn = in.value("model", std::string(""));
+    std::string voice = in.value("voice", std::string("alloy"));
+    ApiRoute route = resolveApiModel(st, modelIn);
+    if (!route.forcedProvider.empty()) {
+        ApiPass r = passThrough(st, "/audio/speech", in, route.forcedProvider, route.forcedModel);
+        if (!r.ok) {
+            resp.sendJson(502, errBody("speech: " + r.error).dump());
+            return;
+        }
+        std::string ct = r.contentType.rfind("audio", 0) == 0 ? r.contentType : "audio/mpeg";
+        resp.send(200, ct, r.body);
+        return;
+    }
+
+    ProviderCfg scfg = providerCfg(st, "speechify");
+    std::string spErr;
+    if (!scfg.key.empty()) {
+        HttpReq r;
+        r.method = "POST";
+        r.url = "https://api.sws.speechify.ai/v1/audio/speech";
+        r.headers.push_back({"Content-Type", "application/json"});
+        r.headers.push_back({"Authorization", "Bearer " + scfg.key});
+        r.body = json{{"input", input}, {"voice_id", speechifyVoice(voice)}, {"audio_format", "mp3"}}.dump();
+        r.receiveTimeoutMs = 120000;
+        HttpResp hr = httpRequest(r);
+        if (hr.status == 200) {
+            try {
+                json j = json::parse(hr.body);
+                std::string b64 = j.value("audio_data", "");
+                if (b64.empty() && j.contains("audio") && j["audio"].is_string()) b64 = j["audio"].get<std::string>();
+                std::string mp3 = base64Decode(b64);
+                if (!mp3.empty()) {
+                    resp.send(200, "audio/mpeg", mp3);
+                    return;
+                }
+                spErr = "speechify returned no audio";
+            } catch (...) {
+                spErr = "speechify returned invalid JSON";
+            }
+        } else {
+            spErr = "speechify HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body);
+        }
+    }
+
+    std::string mp3;
+    for (auto& chunk : ttsChunks(input)) {
+        HttpReq r;
+        r.method = "GET";
+        r.url = "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=" + urlEncode(chunk);
+        r.headers.push_back({"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"});
+        r.receiveTimeoutMs = 60000;
+        HttpResp hr = httpRequest(r);
+        if (hr.status != 200 || hr.body.empty()) {
+            std::string err = "keyless TTS failed: HTTP " + std::to_string(hr.status);
+            if (!spErr.empty()) err += " (" + spErr + ")";
+            err += " — save a Speechify key in Manage, or pin a provider with model 'provider:model'";
+            resp.sendJson(502, errBody(err).dump());
+            return;
+        }
+        mp3 += hr.body;
+    }
+    resp.send(200, "audio/mpeg", mp3);
+}
+
 void handleV1Models(AppState& st, HttpResponse& resp) {
     Settings S = snapshotSettings(st);
     json list = json::array();
@@ -1533,6 +1794,18 @@ void apiRoutesImpl(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     }
     if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
         resp.sendJson(200, json{{"input_tokens", estTokens(req.body)}}.dump());
+        return;
+    }
+    if (req.method == "POST" && (req.path == "/v1/embeddings" || req.path == "/embeddings")) {
+        handleEmbeddings(st, req, resp);
+        return;
+    }
+    if (req.method == "POST" && (req.path == "/v1/images/generations" || req.path == "/images/generations")) {
+        handleImagesGenerations(st, req, resp);
+        return;
+    }
+    if (req.method == "POST" && (req.path == "/v1/audio/speech" || req.path == "/audio/speech")) {
+        handleAudioSpeech(st, req, resp);
         return;
     }
     resp.sendJson(404, errBody("unknown endpoint: " + req.path).dump());
@@ -1818,6 +2091,9 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
                 endpoints.push_back(base + "/v1/chat/completions");
                 endpoints.push_back(base + "/v1/models");
                 endpoints.push_back(base + "/v1/messages");
+                endpoints.push_back(base + "/v1/embeddings");
+                endpoints.push_back(base + "/v1/images/generations");
+                endpoints.push_back(base + "/v1/audio/speech");
             }
             resp.sendJson(200, json{{"running", running},
                                     {"port", S.apiPort},
