@@ -1,6 +1,6 @@
 #pragma once
 
-#define XREE_VERSION "1.1.0"
+#define XREE_VERSION "1.2.0"
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
 <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
