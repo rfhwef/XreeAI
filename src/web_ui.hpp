@@ -1,6 +1,6 @@
 #pragma once
 
-#define XREE_VERSION "1.0.0"
+#define XREE_VERSION "1.1.0"
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
 <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -192,6 +192,15 @@ input[type=range]{flex:1;accent-color:var(--accent)}
 .clear-key{flex:none;background:none;border:0;color:var(--dim2);font-size:11px;padding:0 4px}
 .clear-key:hover{color:var(--bad)}
 .note{font-size:11px;color:var(--dim2);line-height:1.45}
+.btn.sm{padding:6px 12px;font-size:12px;border-radius:8px}
+.keyio{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.del-prov{flex:none;background:none;border:1px solid var(--line2);border-radius:7px;color:var(--dim2);width:24px;height:24px;font-size:15px;line-height:1;padding:0}
+.del-prov:hover{color:var(--bad);border-color:rgba(255,91,106,.5)}
+.custom-form{margin-bottom:14px}
+.custom-form .grid2{align-items:end}
+.custom-form label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:5px}
+.custom-form input,.custom-form select{width:100%}
+.custom-form .cf-msg{font-size:12px;color:var(--dim2);margin-left:2px}
 
 /* ---------- shared cards ---------- */
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:16px}
@@ -330,6 +339,27 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
           <button class="fchip" data-f="enabled" title="enabled providers">Enabled</button>
         </div>
         <span class="count" id="provCount"></span>
+        <div class="keyio">
+          <button class="btn ghost sm" id="keysExport">Export keys</button>
+          <button class="btn ghost sm" id="keysImport">Import keys</button>
+          <button class="btn ghost sm" id="customAdd">+ Custom provider</button>
+          <input type="file" id="keysFile" accept=".json,application/json" class="hidden">
+        </div>
+      </div>
+      <div class="card custom-form hidden" id="customForm">
+        <div class="h2">Add a custom provider</div>
+        <div class="sub" style="margin:0 0 14px">Any OpenAI-compatible or Anthropic-compatible endpoint. The key is stored locally and used across the fallback chain.</div>
+        <div class="grid2">
+          <div><label>Display name</label><input id="cfName" placeholder="My Provider"></div>
+          <div><label>API type</label><select id="cfApi"><option value="openai">OpenAI-compatible</option><option value="anthropic">Anthropic-compatible</option></select></div>
+          <div><label>Base URL</label><input id="cfBase" class="mono" spellcheck="false" placeholder="https://api.example.com/v1"></div>
+          <div><label>API key</label><input id="cfKey" type="password" autocomplete="new-password" placeholder="optional"></div>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn sm" id="cfSave">Add provider</button>
+          <button class="btn ghost sm" id="cfCancel">Cancel</button>
+          <span class="cf-msg" id="cfMsg"></span>
+        </div>
       </div>
       <div class="prov-grid" id="provList"></div>
     </div></div>
@@ -851,6 +881,7 @@ function renderProviders() {
         '<span class="pdot"></span>' +
         '<span class="pname">' + esc(p.name) + ' <span class="pid">' + esc(p.id) + '</span></span>' +
         '<span class="badge ' + esc(p.kind) + '">' + esc(p.kind) + '</span>' +
+        (p.custom ? '<button class="del-prov" title="Remove custom provider">&times;</button>' : '') +
         '<label class="switch"><input type="checkbox" class="en"' + (p.enabled ? ' checked' : '') + '><span class="tr"></span></label>' +
       '</div>' +
       '<div class="prow">' +
@@ -902,7 +933,13 @@ $('#provList').addEventListener('click', async e => {
   const card = e.target.closest('.prov');
   if (!card) return;
   const id = card.dataset.id;
-  if (e.target.classList.contains('eye')) {
+  if (e.target.classList.contains('del-prov')) {
+    if (!confirm('Remove custom provider "' + id + '"?')) return;
+    const r = await fetch('/api/provider/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    const j = await r.json();
+    if (j.ok) { toast('removed · ' + id); await loadState(); }
+    else toast(j.error || 'remove failed', 'bad');
+  } else if (e.target.classList.contains('eye')) {
     const inp = card.querySelector('.pkey');
     inp.type = inp.type === 'password' ? 'text' : 'password';
     e.target.textContent = inp.type === 'password' ? 'show' : 'hide';
@@ -932,6 +969,64 @@ $('#provList').addEventListener('click', async e => {
 });
 $('#provFilter').addEventListener('input', renderProviders);
 $$('#provFilters .fchip').forEach(b => b.addEventListener('click', () => { b.classList.toggle('on'); renderProviders(); }));
+
+/* ---- key export / import ---- */
+$('#keysExport').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/keys/export');
+    const text = await r.text();
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = 'xreeai-keys-' + stamp + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    toast('keys exported', 'ok');
+  } catch (err) { toast('export failed', 'bad'); }
+});
+$('#keysImport').addEventListener('click', () => $('#keysFile').click());
+$('#keysFile').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const r = await fetch('/api/keys/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text });
+    const j = await r.json();
+    if (j.ok) {
+      toast('imported ' + j.imported + ' · skipped ' + j.skipped, j.imported ? 'ok' : 'bad');
+      await loadState();
+    } else toast(j.error || 'import failed', 'bad');
+  } catch (err) { toast('import failed', 'bad'); }
+});
+
+/* ---- custom providers ---- */
+$('#customAdd').addEventListener('click', () => {
+  const f = $('#customForm');
+  f.classList.toggle('hidden');
+  if (!f.classList.contains('hidden')) $('#cfName').focus();
+});
+$('#cfCancel').addEventListener('click', () => $('#customForm').classList.add('hidden'));
+$('#cfSave').addEventListener('click', async () => {
+  const name = $('#cfName').value.trim();
+  const base = $('#cfBase').value.trim();
+  const api = $('#cfApi').value;
+  const key = $('#cfKey').value.trim();
+  const msg = $('#cfMsg');
+  if (!name || !base) { msg.textContent = 'name and base url are required'; return; }
+  msg.textContent = 'adding…';
+  try {
+    const r = await fetch('/api/provider/custom', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, base, api, key }) });
+    const j = await r.json();
+    if (j.ok) {
+      toast('provider added · ' + name, 'ok');
+      $('#cfName').value = ''; $('#cfBase').value = ''; $('#cfKey').value = '';
+      msg.textContent = '';
+      $('#customForm').classList.add('hidden');
+      await loadState();
+    } else { msg.textContent = j.error || 'add failed'; }
+  } catch (err) { msg.textContent = 'add failed'; }
+});
 
 /* ---------------- settings ---------------- */
 function renderSearchSelect() {

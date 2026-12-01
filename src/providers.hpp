@@ -11,6 +11,7 @@ struct Provider {
     std::string keysUrl;  // where to get a key, may be empty
     bool keyless = false; // usable without a key
     std::string note;     // short UI hint
+    std::string api = "openai";  // calling protocol: openai | anthropic
 };
 
 const std::vector<Provider>& providerRegistry();

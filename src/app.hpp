@@ -1,6 +1,7 @@
 #pragma once
 #include "httpd.hpp"
 #include "json.hpp"
+#include "providers.hpp"
 #include <string>
 #include <vector>
 #include <map>
@@ -39,6 +40,7 @@ struct ModelCacheEntry {
 struct AppState {
     Settings settings;
     std::map<std::string, ProviderCfg> providers;
+    std::vector<Provider> customProviders;  // user-added providers (OpenAI/Anthropic)
     std::mutex mtx;
     std::string dataDir;
     std::string configPath;

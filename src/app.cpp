@@ -7,6 +7,7 @@
 #include <set>
 #include <thread>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 
 using nlohmann::json;
@@ -38,6 +39,29 @@ using EmitFn = std::function<void(const std::string&, const json&)>;
 Settings snapshotSettings(AppState& st) {
     std::lock_guard<std::mutex> lk(st.mtx);
     return st.settings;
+}
+
+std::vector<Provider> allProviders(AppState& st) {
+    std::vector<Provider> v = providerRegistry();
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        for (auto& p : st.customProviders) v.push_back(p);
+    }
+    return v;
+}
+
+bool findAnyProvider(AppState& st, const std::string& id, Provider& out) {
+    if (const Provider* p = findProvider(id)) {
+        out = *p;
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(st.mtx);
+    for (auto& p : st.customProviders)
+        if (p.id == id) {
+            out = p;
+            return true;
+        }
+    return false;
 }
 
 bool isLoopbackOrigin(const std::string& o) {
@@ -280,6 +304,125 @@ AttemptOutcome attemptOpenAI(const Provider& p, const ProviderCfg& cfg, const st
     return out;
 }
 
+AttemptOutcome attemptAnthropic(const Provider& p, const ProviderCfg& cfg, const std::string& base,
+                                const std::string& model, const std::vector<ChatMessage>& msgs,
+                                const ChatParams& prm, const std::function<bool(const std::string&)>& onToken) {
+    (void)p;
+    AttemptOutcome out;
+    json body;
+    body["model"] = model;
+    body["max_tokens"] = prm.maxTokens > 0 ? prm.maxTokens : 1024;
+    body["temperature"] = prm.temperature;
+    body["stream"] = true;
+    std::string system;
+    json arr = json::array();
+    for (auto& m : msgs) {
+        if (m.role == "system") {
+            if (!system.empty()) system += "\n\n";
+            system += m.content;
+            continue;
+        }
+        arr.push_back(json{{"role", m.role == "assistant" ? "assistant" : "user"}, {"content", m.content}});
+    }
+    if (!arr.empty()) body["messages"] = arr;
+    if (!system.empty()) body["system"] = system;
+
+    HttpReq req;
+    req.method = "POST";
+    req.url = base + "/messages";
+    req.headers.push_back({"Content-Type", "application/json"});
+    req.headers.push_back({"Accept", "text/event-stream"});
+    req.headers.push_back({"anthropic-version", "2023-06-01"});
+    if (!cfg.key.empty()) req.headers.push_back({"x-api-key", cfg.key});
+    req.body = body.dump();
+    req.connectTimeoutMs = 10000;
+    req.receiveTimeoutMs = prm.timeoutMs;
+
+    std::string buf, errMsg;
+    bool got = false;
+    auto handleLine = [&](std::string line) {
+        line = trim(line);
+        if (line.rfind("data:", 0) != 0) return;
+        std::string payload = trim(line.substr(5));
+        if (payload.empty() || payload == "[DONE]") return;
+        json j;
+        try {
+            j = json::parse(payload);
+        } catch (...) {
+            return;
+        }
+        std::string type = j.value("type", std::string(""));
+        if (type == "error") {
+            errMsg = extractApiError(j.dump());
+            return;
+        }
+        if (type == "content_block_delta" && j.contains("delta") && j["delta"].is_object()) {
+            auto& d = j["delta"];
+            std::string piece;
+            if (d.contains("text") && d["text"].is_string()) piece = d["text"].get<std::string>();
+            if (!piece.empty()) {
+                got = true;
+                if (!onToken(piece)) return;
+            }
+        }
+    };
+
+    HttpResp resp = httpRequestStream(req, [&](const char* d, size_t n) {
+        buf.append(d, n);
+        size_t pos;
+        while ((pos = buf.find('\n')) != std::string::npos) {
+            handleLine(buf.substr(0, pos));
+            buf.erase(0, pos + 1);
+        }
+        return true;
+    });
+
+    if (resp.aborted) {
+        out.ok = true;
+        return out;
+    }
+    if (resp.status != 0 && (resp.status < 200 || resp.status >= 300)) {
+        std::string e = extractApiError(resp.body);
+        out.error = "HTTP " + std::to_string(resp.status) + (e.empty() ? "" : ": " + e);
+        return out;
+    }
+    if (!resp.error.empty()) {
+        out.error = resp.error;
+        return out;
+    }
+    if (!got && !errMsg.empty()) {
+        out.error = errMsg;
+        return out;
+    }
+    if (!got) {
+        // Non-stream JSON fallback: { content: [ { type: "text", text: "..." } ] }
+        try {
+            json j = json::parse(resp.body);
+            std::string text;
+            if (j.contains("content") && j["content"].is_array()) {
+                for (auto& part : j["content"])
+                    if (part.is_object() && part.value("type", std::string("text")) == "text" &&
+                        part.contains("text") && part["text"].is_string())
+                        text += part["text"].get<std::string>();
+            }
+            if (!text.empty()) {
+                onToken(text);
+                out.ok = true;
+                return out;
+            }
+            if (j.contains("error")) {
+                out.error = extractApiError(resp.body);
+                return out;
+            }
+        } catch (...) {
+        }
+        out.error = "provider returned no text";
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
 std::string buildHordePrompt(const std::vector<ChatMessage>& msgs) {
     std::string p;
     for (auto& m : msgs) {
@@ -365,11 +508,12 @@ AttemptOutcome attemptHorde(const Provider& p, const ProviderCfg& cfg, const std
 }
 
 json fetchModels(AppState& st, const std::string& id, bool force, std::string& err) {
-    const Provider* p = findProvider(id);
-    if (!p) {
+    Provider prov;
+    if (!findAnyProvider(st, id, prov)) {
         err = "unknown provider";
         return json::array();
     }
+    const Provider* p = &prov;
     ProviderCfg cfg = providerCfg(st, id);
     if (!cfg.enabled) {
         err = "provider is disabled";
@@ -443,13 +587,14 @@ std::vector<Candidate> resolveCandidates(AppState& st, const std::vector<std::st
         if (colon != std::string::npos) {
             std::string prov = entry.substr(0, colon);
             std::string model = entry.substr(colon + 1);
-            if (findProvider(prov) && !model.empty()) {
+            Provider known;
+            if (findAnyProvider(st, prov, known) && !model.empty()) {
                 add(prov, model);
                 continue;
             }
         }
         int added = 0;
-        for (auto& p : providerRegistry()) {
+        for (auto& p : allProviders(st)) {
             if (p.kind != "chat" && p.kind != "horde") continue;
             ProviderCfg cfg = providerCfg(st, p.id);
             if (!cfg.enabled) continue;
@@ -471,7 +616,7 @@ json webSearch(AppState& st, const std::string& forced, const std::string& q, st
     }
     std::string pid = forced;
     if (pid.empty()) {
-        for (auto& p : providerRegistry()) {
+        for (auto& p : allProviders(st)) {
             if (p.kind != "search") continue;
             ProviderCfg cfg = providerCfg(st, p.id);
             if (cfg.enabled && !cfg.key.empty()) {
@@ -484,8 +629,8 @@ json webSearch(AppState& st, const std::string& forced, const std::string& q, st
         err = "no search provider configured (Manage → add a key for Brave, Tavily, Exa, Firecrawl, Linkup or Parallel)";
         return results;
     }
-    const Provider* p = findProvider(pid);
-    if (!p) {
+    Provider prov;
+    if (!findAnyProvider(st, pid, prov)) {
         err = "unknown search provider: " + pid;
         return results;
     }
@@ -670,8 +815,9 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
             break;
         }
         auto& c = cands[i];
-        const Provider* p = findProvider(c.provider);
-        if (!p) continue;
+        Provider prov;
+        if (!findAnyProvider(st, c.provider, prov)) continue;
+        const Provider* p = &prov;
         ProviderCfg cfg = providerCfg(st, c.provider);
         if (!cfg.enabled) continue;
         std::string berr;
@@ -697,9 +843,10 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
             emit("token", json{{"v", t}});
             return true;
         };
-        AttemptOutcome r = (p->kind == "horde")
-                               ? attemptHorde(*p, cfg, base, c.model, msgs, prm, onTok)
-                               : attemptOpenAI(*p, cfg, base, c.model, msgs, prm, onTok);
+        AttemptOutcome r;
+        if (p->kind == "horde") r = attemptHorde(*p, cfg, base, c.model, msgs, prm, onTok);
+        else if (p->api == "anthropic") r = attemptAnthropic(*p, cfg, base, c.model, msgs, prm, onTok);
+        else r = attemptOpenAI(*p, cfg, base, c.model, msgs, prm, onTok);
         if (r.ok) {
             run.ok = true;
             run.provider = c.provider;
@@ -798,11 +945,12 @@ void handleUiChat(AppState& st, const HttpRequest& req, HttpResponse& resp) {
 void handleUiProviderTest(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     std::string id = in.value("id", std::string(""));
-    const Provider* p = findProvider(id);
-    if (!p) {
+    Provider prov;
+    if (!findAnyProvider(st, id, prov)) {
         resp.sendJson(404, json{{"ok", false}, {"error", "unknown provider"}}.dump());
         return;
     }
+    const Provider* p = &prov;
     ProviderCfg cfg = providerCfg(st, id);
     if (p->kind == "chat" || p->kind == "horde") {
         if (cfg.key.empty() && !p->keyless) {
@@ -970,7 +1118,7 @@ void handleUiModels(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     if (id == "all") {
         json models = json::array();
         std::set<std::string> seen;
-        for (auto& p : providerRegistry()) {
+        for (auto& p : allProviders(st)) {
             if (p.kind != "chat" && p.kind != "horde") continue;
             ProviderCfg cfg = providerCfg(st, p.id);
             if (!cfg.enabled) continue;
@@ -992,6 +1140,130 @@ void handleUiModels(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json list = json::array();
     for (auto& m : models) list.push_back(json::object({{"id", m.get<std::string>()}, {"provider", id}}));
     resp.sendJson(200, json{{"models", list}, {"error", err}}.dump());
+}
+
+// ---------- key export / import ----------
+
+std::string hostOf(const std::string& url) {
+    std::string u = trim(url);
+    auto s = u.find("://");
+    if (s != std::string::npos) u = u.substr(s + 3);
+    auto e = u.find_first_of("/?#");
+    if (e != std::string::npos) u = u.substr(0, e);
+    auto c = u.find(':');
+    if (c != std::string::npos) u = u.substr(0, c);
+    for (auto& ch : u) ch = (char)tolower((unsigned char)ch);
+    return u;
+}
+
+json exportKeys(AppState& st) {
+    std::map<std::string, ProviderCfg> provs;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        provs = st.providers;
+    }
+    json keys = json::array();
+    for (auto& p : allProviders(st)) {
+        auto it = provs.find(p.id);
+        if (it == provs.end() || it->second.key.empty()) continue;
+        auto& cfg = it->second;
+        json e = {{"platform", p.id}, {"key", cfg.key}, {"label", p.name}, {"enabled", cfg.enabled}};
+        if (!cfg.base.empty()) e["baseUrl"] = cfg.base;
+        if (!cfg.extra.empty()) e["extra"] = cfg.extra;
+        keys.push_back(e);
+    }
+    return json{{"version", 1}, {"exportedAt", nowIso()}, {"source", "XreeAI"}, {"keys", keys}};
+}
+
+json importKeys(AppState& st, const std::string& body) {
+    json in = json::parse(body);
+    struct Entry {
+        std::string platform, key, label, base, extra;
+    };
+    std::vector<Entry> entries;
+    if (in.contains("keys") && in["keys"].is_array()) {
+        for (auto& e : in["keys"]) {
+            if (!e.is_object()) continue;
+            Entry en;
+            for (auto k : {"platform", "provider", "id"})
+                if (en.platform.empty() && e.contains(k) && e[k].is_string()) en.platform = e[k].get<std::string>();
+            if (e.contains("key") && e["key"].is_string()) en.key = e["key"].get<std::string>();
+            if (e.contains("label") && e["label"].is_string()) en.label = e["label"].get<std::string>();
+            for (auto k : {"baseUrl", "base"})
+                if (en.base.empty() && e.contains(k) && e[k].is_string()) en.base = e[k].get<std::string>();
+            if (e.contains("extra") && e["extra"].is_string()) en.extra = e["extra"].get<std::string>();
+            entries.push_back(en);
+        }
+    } else if (in.is_object()) {
+        // Flat map of providerId -> key.
+        for (auto& [k, v] : in.items()) {
+            if (!v.is_string() || v.get<std::string>().empty()) continue;
+            Entry en;
+            en.platform = k;
+            en.key = v.get<std::string>();
+            entries.push_back(en);
+        }
+    }
+
+    // Generic "endpoint not preset" slots for custom base URLs with no matching provider.
+    std::vector<std::string> slots;
+    for (auto id : {"freeai", "gizmo", "simplellm", "waterfall", "logfare", "keenable"})
+        if (findProvider(id)) slots.push_back(id);
+
+    json details = json::array();
+    int imported = 0, skipped = 0;
+    for (auto& en : entries) {
+        std::string key = trim(en.key);
+        if (key.empty()) {
+            skipped++;
+            details.push_back(json{{"platform", en.platform}, {"status", "skipped: empty key"}});
+            continue;
+        }
+        std::string target;
+        bool baseOverride = false;
+        Provider known;
+        if (findAnyProvider(st, en.platform, known)) {
+            target = en.platform;
+        } else {
+            std::string bh = hostOf(en.base);
+            if (!bh.empty()) {
+                for (auto& p : allProviders(st)) {
+                    if (hostOf(p.base) == bh) {
+                        target = p.id;
+                        break;
+                    }
+                }
+            }
+        }
+        if (target.empty() && !trim(en.base).empty() && !slots.empty()) {
+            target = slots.front();
+            slots.erase(slots.begin());
+            baseOverride = true;
+        }
+        if (target.empty()) {
+            skipped++;
+            details.push_back(json{{"platform", en.platform}, {"status", "skipped: no matching provider"}});
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            auto& cfg = st.providers[target];
+            cfg.key = key;
+            cfg.enabled = true;
+            if (baseOverride && !trim(en.base).empty()) cfg.base = trim(en.base);
+            if (!trim(en.extra).empty()) cfg.extra = trim(en.extra);
+        }
+        imported++;
+        details.push_back(json{{"platform", en.platform},
+                               {"target", target},
+                               {"status", baseOverride ? "imported with base override" : "imported"}});
+    }
+    if (imported) appSave(st);
+    return json{{"ok", true},
+                {"imported", imported},
+                {"skipped", skipped},
+                {"total", (int)entries.size()},
+                {"details", details}};
 }
 
 // ---------- API server (OpenAI + Anthropic compatible) ----------
@@ -1031,8 +1303,11 @@ ApiRoute resolveApiModel(AppState& st, const std::string& modelIn) {
     if (m.empty() || m == "auto" || m == "chain" || m == "xree" || m == "xree-auto")
         return ApiRoute{chain, "", ""};
     size_t colon = m.find(':');
-    if (colon != std::string::npos && findProvider(m.substr(0, colon)))
-        return ApiRoute{{}, m.substr(0, colon), m.substr(colon + 1)};
+    if (colon != std::string::npos) {
+        Provider known;
+        if (findAnyProvider(st, m.substr(0, colon), known))
+            return ApiRoute{{}, m.substr(0, colon), m.substr(colon + 1)};
+    }
     return ApiRoute{{m}, "", ""};
 }
 
@@ -1212,7 +1487,7 @@ void handleV1Models(AppState& st, HttpResponse& resp) {
         if (c.empty() || !seen.insert(c).second) continue;
         list.push_back(json{{"id", c}, {"object", "model"}, {"created", 0}, {"owned_by", "xree-chain"}});
     }
-    for (auto& p : providerRegistry()) {
+    for (auto& p : allProviders(st)) {
         if (p.kind != "chat" && p.kind != "horde") continue;
         ProviderCfg cfg = providerCfg(st, p.id);
         if (!cfg.enabled) continue;
@@ -1276,16 +1551,18 @@ ProviderCfg providerCfg(AppState& st, const std::string& id) {
 json appStateJson(AppState& st) {
     Settings S = snapshotSettings(st);
     json providers = json::array();
-    for (auto& p : providerRegistry()) {
+    for (auto& p : allProviders(st)) {
         ProviderCfg cfg;
         {
             std::lock_guard<std::mutex> lk(st.mtx);
             auto it = st.providers.find(p.id);
             if (it != st.providers.end()) cfg = it->second;
         }
+        bool custom = p.id.rfind("custom-", 0) == 0;
         json pj = {{"id", p.id},       {"name", p.name},         {"kind", p.kind},
                    {"base", p.base},   {"auth", p.auth},         {"keysUrl", p.keysUrl},
                    {"keyless", p.keyless}, {"note", p.note},      {"enabled", cfg.enabled},
+                   {"api", p.api},     {"custom", custom},
                    {"keySet", !cfg.key.empty()},
                    {"keyHint", cfg.key.size() > 8 ? cfg.key.substr(0, 4) + "…" + cfg.key.substr(cfg.key.size() - 4)
                                                   : (cfg.key.empty() ? "" : "set")},
@@ -1349,6 +1626,23 @@ void appInit(AppState& st, const std::string& dataDir) {
                 st.providers[k] = cfg;
             }
         }
+        if (j.contains("customProviders") && j["customProviders"].is_array()) {
+            st.customProviders.clear();
+            for (auto& v : j["customProviders"]) {
+                if (!v.is_object()) continue;
+                Provider p;
+                p.id = v.value("id", std::string(""));
+                if (p.id.empty()) continue;
+                p.name = v.value("name", std::string("Custom"));
+                p.base = v.value("base", std::string(""));
+                p.auth = v.value("auth", std::string("bearer"));
+                p.kind = v.value("kind", std::string("chat"));
+                p.api = v.value("api", std::string("openai"));
+                p.note = v.value("note", std::string(""));
+                st.customProviders.push_back(p);
+                if (!st.providers.count(p.id)) st.providers[p.id] = ProviderCfg{};
+            }
+        }
     } catch (...) {
     }
 }
@@ -1365,6 +1659,15 @@ void appSave(AppState& st) {
             if (cfg.key.empty() && cfg.base.empty() && cfg.extra.empty() && !cfg.enabled) continue;
             j["providers"][id] = json{{"key", cfg.key}, {"base", cfg.base}, {"extra", cfg.extra}, {"enabled", cfg.enabled}};
         }
+        j["customProviders"] = json::array();
+        for (auto& p : st.customProviders)
+            j["customProviders"].push_back(json{{"id", p.id},
+                                                {"name", p.name},
+                                                {"base", p.base},
+                                                {"auth", p.auth},
+                                                {"kind", p.kind},
+                                                {"api", p.api},
+                                                {"note", p.note}});
     }
     writeFileAtomic(st.configPath, j.dump(2));
 }
@@ -1403,7 +1706,8 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         if (path == "/api/provider" && req.method == "POST") {
             json in = json::parse(req.body);
             std::string id = in.value("id", std::string(""));
-            if (!findProvider(id)) {
+            Provider knownProv;
+            if (!findAnyProvider(st, id, knownProv)) {
                 resp.sendJson(404, json{{"ok", false}, {"error", "unknown provider"}}.dump());
                 return;
             }
@@ -1421,6 +1725,62 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         }
         if (path == "/api/provider/test" && req.method == "POST") {
             handleUiProviderTest(st, req, resp);
+            return;
+        }
+        if (path == "/api/provider/custom" && req.method == "POST") {
+            json in = json::parse(req.body);
+            std::string name = trim(in.value("name", std::string("")));
+            std::string base = trim(in.value("base", std::string("")));
+            std::string api = in.value("api", std::string("openai"));
+            std::string key = trim(in.value("key", std::string("")));
+            if (name.empty() || base.empty()) {
+                resp.sendJson(400, json{{"ok", false}, {"error", "name and base url required"}}.dump());
+                return;
+            }
+            if (api != "anthropic") api = "openai";
+            std::string id;
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                do { id = "custom-" + hexId(8); } while (st.providers.count(id));
+                Provider p;
+                p.id = id;
+                p.name = name;
+                p.base = base;
+                p.auth = (api == "anthropic") ? "x-api-key" : "bearer";
+                p.kind = "chat";
+                p.api = api;
+                p.note = (api == "anthropic") ? "custom Anthropic-compatible endpoint"
+                                              : "custom OpenAI-compatible endpoint";
+                st.customProviders.push_back(p);
+                auto& cfg = st.providers[id];
+                cfg.key = key;
+                cfg.enabled = !key.empty();
+            }
+            appSave(st);
+            resp.sendJson(200, json{{"ok", true}, {"id", id}}.dump());
+            return;
+        }
+        if (path == "/api/provider/remove" && req.method == "POST") {
+            json in = json::parse(req.body);
+            std::string id = in.value("id", std::string(""));
+            if (id.rfind("custom-", 0) != 0) {
+                resp.sendJson(400, json{{"ok", false}, {"error", "not a custom provider"}}.dump());
+                return;
+            }
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                auto& v = st.customProviders;
+                auto it = std::find_if(v.begin(), v.end(), [&](const Provider& p) { return p.id == id; });
+                if (it != v.end()) { v.erase(it); found = true; }
+                st.providers.erase(id);
+            }
+            if (!found) {
+                resp.sendJson(404, json{{"ok", false}, {"error", "custom provider not found"}}.dump());
+                return;
+            }
+            appSave(st);
+            resp.sendJson(200, json{{"ok", true}}.dump());
             return;
         }
         if (path == "/api/models" && req.method == "GET") {
@@ -1465,6 +1825,15 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
                                     {"tokenSet", !S.apiToken.empty()},
                                     {"endpoints", endpoints}}
                                     .dump());
+            return;
+        }
+        if (path == "/api/keys/export" && req.method == "GET") {
+            resp.setHeader("Content-Disposition", "attachment; filename=\"xreeai-keys.json\"");
+            resp.sendJson(200, exportKeys(st).dump(2));
+            return;
+        }
+        if (path == "/api/keys/import" && req.method == "POST") {
+            resp.sendJson(200, importKeys(st, req.body).dump());
             return;
         }
         resp.sendJson(404, json{{"error", "not found"}}.dump());
