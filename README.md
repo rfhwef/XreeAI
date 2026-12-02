@@ -32,6 +32,13 @@ winget (after the manifests in [`packaging/winget`](packaging/winget) are accept
 winget install rfhwef.XreeAI
 ```
 
+Scoop (live now, from [`rfhwef/scoop-bucket`](https://github.com/rfhwef/scoop-bucket)):
+
+```powershell
+scoop bucket add rfhwef https://github.com/rfhwef/scoop-bucket
+scoop install xreeai
+```
+
 ---
 
 ## Features
