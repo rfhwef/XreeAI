@@ -1,10 +1,10 @@
 # XreeAI
 
-A lightweight Windows desktop app that routes chat across **79 free AI providers** with automatic chain fallback, plus a local **OpenAI- and Anthropic-compatible** API server.
+A lightweight Windows desktop app that routes chat across **94 free AI providers** with automatic chain fallback, plus a local **OpenAI- and Anthropic-compatible** API server.
 
 Point it at any model, and if that model or provider fails it silently moves down your fallback chain until one answers. No cloud account, no backend — the app is a single native executable that hosts its own UI and API.
 
-> Download: see [Releases](https://github.com/rfhwef/XreeAI/releases).
+> Download: see [Releases](https://github.com/rfhwef/XreeAI/releases). Benchmark: [rfhwef.github.io/XreeAI/bench](https://rfhwef.github.io/XreeAI/bench/).
 
 ---
 
@@ -43,7 +43,9 @@ scoop install xreeai
 
 ## Features
 
-- **79 providers** — free tiers, trials and relays. 67 chat/LLM, 7 web-search, TTS, vector and special providers.
+- **94 providers** — free tiers, trials and relays. 82 chat/LLM, 7 web-search, TTS, vector and special providers.
+- **Live catalog feed** — at startup the app pulls [`catalog.json`](catalog.json) from this repo and merges it over the compiled registry, so new providers and model fixes land without a rebuild. Entries are validated at the boundary (id shape, kind, API dialect, HTTPS base) and a bad feed changes nothing. Cached to `data/catalog.json`; toggle in Settings, refresh from **Settings → Live catalog feed**. Override the URL with `XREE_CATALOG_URL`.
+- **Per-provider quota caps** — set daily/monthly request and token caps per provider in **Settings → Provider quotas**. At the cap the provider pauses itself, the chain skips it, and it resumes when the UTC period rolls over. Counters persist in `data/quota.json`.
 - **Chain fallback** — a bare model name is tried across every enabled provider; `provider:model` pins one. Failover happens until the first token is committed, and mid-stream failures splice the next candidate into the same response.
 - **Health-aware routing** — providers are ordered by recent success rate, latency and consecutive failures, so a flaky provider drops back automatically without you touching the chain.
 - **Tool calling + vision passthrough** — OpenAI `tools`/`tool_choice` and multimodal (image) content are forwarded intact to the provider, in both streaming and non-streaming mode. Image-bearing requests are fronted with vision-capable models; toggle **Vision fallback** in Settings to turn that routing off.
@@ -56,7 +58,9 @@ scoop install xreeai
 - **Web grounding** — optional Brave / Tavily / Exa / Firecrawl / Linkup / Parallel / SerpAPI search injected into prompts with citations.
 - **Text-to-speech** — speak replies via Speechify, keyless Google TTS fallback.
 - **Keys encrypted at rest** — saved keys are sealed with Windows DPAPI for the current user, stored as `enc:` blobs in the config.
-- **Tray + start with Windows** — a system-tray icon opens the UI or quits; optional run-at-login and a single-instance guard (a second launch raises the first window instead of starting another server).
+- **Tray + start with Windows** — a system-tray icon opens the UI or quits; right-click gives quick routing (pin a provider from the tray, or back to Auto) and an API server toggle. `Ctrl+Alt+X` opens the UI from anywhere. Optional run-at-login and a single-instance guard per data directory (a second launch raises the first window instead of starting another server).
+- **Headless + portable** — `--headless` runs the API server with no tray and no browser (ideal for a service); `--data <dir>`, `--portable` or `XREE_DATA` keep config, keys and logs wherever you point them; `--port <n>` sets the UI port.
+- **One-click client setup** — **Server → One-click client setup** generates ready-to-paste config for **Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code and Pi**, pointed at your local server with your token. Copy or download each file.
 - **Silent self-update** — on startup the app hashes its own exe, pulls the latest release's SHA256 from GitHub, and if a newer build is out it downloads, verifies and swaps the exe in place. `data/` (keys, usage) is never touched. Toggle it in Settings; when it can't write the exe (e.g. read-only install dir) a banner links to the release instead.
 - **Hardened HTTP edge** — 32 KB header cap with `431`, 64 MB body cap, and a concurrency gate that sheds load above 128 in-flight connections.
 - **Self-contained** — statically linked, no runtime to install. Config is a single JSON file next to the exe.
@@ -109,11 +113,26 @@ The binary lands in `build/XreeAI.exe`.
 
 ## Run
 
-Double-click `XreeAI.exe`. It starts a local web server, picks the first free port in **8788–8887**, and opens the UI in an app window (Edge/Chrome) or your default browser.
+Double-click `XreeAI.exe`. It starts a local web server, picks the first free port from **8788**, and opens the UI in an app window (Edge/Chrome) or your default browser.
 
 - UI: `http://127.0.0.1:8788` (or the next free port — see the console banner).
+- `Ctrl+Alt+X` opens the UI; the tray icon opens it too. Right-click the tray for quick routing and the API server toggle.
 - Set `XREE_NO_BROWSER=1` to suppress the browser launch.
-- Runtime data (config, keys) is written to `data/config.json` **next to the exe**.
+- Runtime data (config, keys, usage, quota counters, catalog cache) is written to `data/` **next to the exe**.
+
+Flags:
+
+| Flag | Effect |
+| --- | --- |
+| `--headless` | Start the API server only — no tray, no browser |
+| `--no-browser` | Start normally without launching a browser |
+| `--port <n>` | First UI port to try (default `8788`, scans 100 up) |
+| `--data <dir>` / `-d` | Data directory (default `data/` next to the exe) |
+| `--portable` | Force `data/` next to the exe even if `XREE_DATA` is set |
+| `--dump-catalog` | Print the compiled provider registry as feed JSON (schema 1) and exit |
+| `--version` / `-v` | Print the version and exit |
+
+Environment: `XREE_DATA` (data dir), `XREE_NO_BROWSER`, `XREE_CATALOG_URL` (override the feed URL).
 
 ---
 
@@ -175,16 +194,54 @@ curl http://127.0.0.1:8789/v1/messages \
 
 Auth accepts `Authorization: Bearer …`, `x-api-key: …`, or `api-key: …`. Leave the token blank to disable auth (localhost only is recommended).
 
+### Point your tools at it
+
+**Server → One-click client setup** writes the config for each of these, with your host, port and token filled in:
+
+| Tool | What it sets |
+| --- | --- |
+| Claude Code | `~/.claude/settings.json` → `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL=auto` |
+| Qoder | OpenAI-compatible base URL + key + model `auto` |
+| OpenCode | `opencode.json` with `@ai-sdk/openai-compatible` provider `xreeai` |
+| Kilo Code | VS Code settings `kilo-code.apiProvider` / `openAiBaseUrl` / `openAiApiKey` / `openAiModelId` |
+| Cline | VS Code settings `cline.*` (OpenAI compatible) |
+| Roo Code | VS Code settings `roo-cline.*` (OpenAI compatible) |
+| Pi | `OPENAI_BASE_URL` / `OPENAI_API_KEY` env |
+
+---
+
+## Benchmark
+
+Reproducible, script-driven, machine-specific. Every number on the [benchmark page](https://rfhwef.github.io/XreeAI/bench/) is produced by [`bench/bench.py`](bench/bench.py); the page reads its `results.json` and publishes the raw runs.
+
+On the build machine (Windows 11 10.0.26200 x64, Intel64 Family 6):
+
+| Metric | Value |
+| --- | --- |
+| Binary size | 3.79 MB |
+| Cold start (median of 5) | 226 ms |
+| Idle working set | 15.4 MB |
+| Local HTTP `GET /api/state` | p50 3.71 ms · p95 24.93 ms · p99 27.99 ms |
+| Embedded UI | 75,750 bytes |
+
+```sh
+python bench/bench.py --exe build/XreeAI.exe --runs 5 --json bench/results.json
+```
+
+It runs the exe with `--no-browser --data <tmp>` and a dead catalog URL so every run is offline and deterministic, then measures cold start to the first `200` on `/api/state`, idle private working set via `tasklist`, and 200 serial loopback requests. A minimal 3-line Node JSON server is included only as an interpreter-floor reference, clearly labeled. Nothing leaves the machine.
+
+To refresh the Pages copy: run the script, then copy `bench/results.json` to `docs/bench/results.json` and commit.
+
 ---
 
 ## Providers
 
-Grouped by role. Free tiers and trials only; providers with no free access were excluded.
+Grouped by role. Free tiers and trials only; providers with no free access were excluded. The live catalog feed can add more at runtime.
 
 <details>
-<summary><b>Chat / LLM (67)</b></summary>
+<summary><b>Chat / LLM (82)</b></summary>
 
-OpenRouter (`openrouter`), Groq (`groq`), Google AI Studio (`google`), Mistral (`mistral`), Cohere (`cohere`), NVIDIA NIM (`nvidia`), Cloudflare Workers AI (`cloudflare`), OVH AI Endpoints (`ovh`), Requesty (`requesty`), Zhipu AI (`zhipu`), Pollinations (`pollinations`), AI Horde (`aihorde`), Agnes AI (`agnes`), Aion Labs (`aion`), BazaarLink (`bazaarlink`), Kilo Gateway (`kilo`), ModelScope (`modelscope`), AMD Radeon Cloud (`radeon`), Routeway (`routeway`), SEA-LION (`sealion`), UnoRouter (`unorouter`), xKiro (`xkiro`), ElectronHub (`electronhub`), Router9 (`router9`), Septor Labs (`septor`), CLOD (`clod`), BlazeAPI (`blaze`), Api.Airforce (`airforce`), DreamPrompting (`dreamprompting`), ACLIDE (`aclide`), Moondream (`moondream`), LLMTR (`llmtr`), BlockRun (`blockrun`), Typhoon (`typhoon`), Inferbase (`inferbase`), Kenari (`kenari`), KiosAPI (`kiosapi`), Cerebras (`cerebras`), SambaNova (`sambanova`), Together AI (`together`), DeepInfra (`deepinfra`), GitHub Models (`github`), Fireworks (`fireworks`), Novita AI (`novita`), glhf.chat (`glhf`), Chutes (`chutes`), Moonshot (`moonshot`), Scaleway (`scaleway`), SiliconFlow (`siliconflow`), Z.ai (`zai`), Alibaba Model Studio (`dashscope`), LLM7 (`llm7`), OpenCode Zen (`opencodezen`), Arli AI (`arliai`), Nebius AI Studio (`nebius`), Inference.net (`inferencenet`), Hugging Face (`huggingface`), Ollama Cloud (`ollama`), MegaNova AI (`meganova`), Gitee AI (`gitee`), Vercel AI Gateway (`vercel`), Free.ai (`freeai`), Gizmo (`gizmo`), SimpleLLM (`simplellm`), Waterfall (`waterfall`), Logfare (`logfare`), Keenable (`keenable`)
+OpenRouter (`openrouter`), Groq (`groq`), Google AI Studio (`google`), Mistral (`mistral`), Cohere (`cohere`), NVIDIA NIM (`nvidia`), Cloudflare Workers AI (`cloudflare`), OVH AI Endpoints (`ovh`), Requesty (`requesty`), Zhipu AI (`zhipu`), Pollinations (`pollinations`), AI Horde (`aihorde`), Agnes AI (`agnes`), Aion Labs (`aion`), BazaarLink (`bazaarlink`), Kilo Gateway (`kilo`), ModelScope (`modelscope`), AMD Radeon Cloud (`radeon`), Routeway (`routeway`), SEA-LION (`sealion`), UnoRouter (`unorouter`), xKiro (`xkiro`), ElectronHub (`electronhub`), Router9 (`router9`), Septor Labs (`septor`), CLOD (`clod`), BlazeAPI (`blaze`), Api.Airforce (`airforce`), DreamPrompting (`dreamprompting`), ACLIDE (`aclide`), Moondream (`moondream`), LLMTR (`llmtr`), BlockRun (`blockrun`), Typhoon (`typhoon`), Inferbase (`inferbase`), Kenari (`kenari`), KiosAPI (`kiosapi`), Cerebras (`cerebras`), SambaNova (`sambanova`), Together AI (`together`), DeepInfra (`deepinfra`), GitHub Models (`github`), Fireworks (`fireworks`), Novita AI (`novita`), glhf.chat (`glhf`), Chutes (`chutes`), Moonshot (`moonshot`), Scaleway (`scaleway`), SiliconFlow (`siliconflow`), Z.ai (`zai`), Alibaba Model Studio (`dashscope`), LLM7 (`llm7`), OpenCode Zen (`opencodezen`), Arli AI (`arliai`), Nebius AI Studio (`nebius`), Inference.net (`inferencenet`), Hugging Face (`huggingface`), Ollama Cloud (`ollama`), MegaNova AI (`meganova`), Gitee AI (`gitee`), Vercel AI Gateway (`vercel`), TokenReply (`tokenreply`), LiteRouter (`literouter`), Composite (`composite`), Cline (`cline`), OrcaRouter (`orcarouter`), InferX (`inferx`), SandBase (`sandbase`), Nous Portal (`nousportal`), CrowLLM (`crowllm`), Dahl Inference (`dahl`), Zro (`zro`), Infron (`infron`), HiLinkup (`hilinkup`), APInex (`apinex`), Yeta (`yeta`), Free.ai (`freeai`), Gizmo (`gizmo`), SimpleLLM (`simplellm`), Waterfall (`waterfall`), Logfare (`logfare`), Keenable (`keenable`)
 
 </details>
 
@@ -208,17 +265,25 @@ Speechify — text-to-speech (`speechify`), Pinecone — vector DB key storage (
 
 ```
 CMakeLists.txt
+catalog.json      live provider feed (schema 1), generated by --dump-catalog
 src/
-  main.cpp        entry, port scan, tray + single instance, browser launch
+  main.cpp        entry, flags, port scan, tray + hotkey + single instance, browser launch
   util.{hpp,cpp}  paths, UTF-8, base64, DPAPI, run-at-login, file IO
   net.{hpp,cpp}   WinHTTP client (incl. streaming with status hook)
   httpd.{hpp,cpp} Winsock HTTP server
   providers.*     provider registry
-  app.*           chat engine, chain fallback, passthrough, usage, UI + API routes, config
+  app.*           chat engine, chain fallback, passthrough, usage, quotas, catalog, UI + API routes, config
   web_ui.hpp      embedded single-page UI (HTML/CSS/JS)
   json.hpp        nlohmann/json (vendored)
+bench/
+  bench.py        reproducible benchmark harness (stdlib only)
+  results.json    last run on the build machine
+docs/
+  index.html      Pages landing page
+  bench/          Pages benchmark (reads results.json)
 packaging/
   winget/         winget manifests (portable installer)
+  scoop/          Scoop manifest
   gen-winget.ps1  fills version + SHA256 into the manifests
   sign.ps1        Authenticode signing via signtool
 install.ps1       PowerShell installer (latest release, SHA256-verified)

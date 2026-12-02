@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <windows.h>
 
 using nlohmann::json;
@@ -45,7 +46,11 @@ Settings snapshotSettings(AppState& st) {
 }
 
 std::vector<Provider> allProviders(AppState& st) {
-    std::vector<Provider> v = providerRegistry();
+    std::vector<Provider> v;
+    {
+        std::lock_guard<std::mutex> lk(st.catalogMtx);
+        v = st.catalog;
+    }
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         for (auto& p : st.customProviders) v.push_back(p);
@@ -54,9 +59,13 @@ std::vector<Provider> allProviders(AppState& st) {
 }
 
 bool findAnyProvider(AppState& st, const std::string& id, Provider& out) {
-    if (const Provider* p = findProvider(id)) {
-        out = *p;
-        return true;
+    {
+        std::lock_guard<std::mutex> lk(st.catalogMtx);
+        for (auto& p : st.catalog)
+            if (p.id == id) {
+                out = p;
+                return true;
+            }
     }
     std::lock_guard<std::mutex> lk(st.mtx);
     for (auto& p : st.customProviders)
@@ -219,6 +228,60 @@ void usageSaveLocked(AppState& st) {
                     json{{"day", st.usageDay}, {"today", st.usageToday}, {"events", evs}}.dump());
 }
 
+// ---------- quota counters ----------
+
+std::string utcDay() { return nowIso().substr(0, 10); }
+std::string utcMonth() { return nowIso().substr(0, 7); }
+
+void quotaRollLocked(QuotaCounter& c) {
+    const std::string d = utcDay(), m = utcMonth();
+    if (c.day != d) {
+        c.day = d;
+        c.dayReq = 0;
+        c.dayTokens = 0;
+    }
+    if (c.month != m) {
+        c.month = m;
+        c.monthReq = 0;
+        c.monthTokens = 0;
+    }
+}
+
+void quotaSaveLocked(AppState& st) {
+    json used = json::object();
+    for (auto& [id, c] : st.quotaUsed)
+        used[id] = json{{"day", c.day},   {"month", c.month},   {"dayReq", c.dayReq}, {"dayTok", c.dayTokens},
+                        {"monthReq", c.monthReq}, {"monthTok", c.monthTokens}};
+    writeFileAtomic(pathJoin(st.dataDir, "quota.json"), json{{"used", used}}.dump());
+}
+
+// Caller holds quotaMtx.
+void quotaAddLocked(AppState& st, const std::string& id, int tokens, bool counted) {
+    if (id.empty()) return;
+    auto& c = st.quotaUsed[id];
+    quotaRollLocked(c);
+    if (!counted) return;
+    c.dayReq++;
+    c.monthReq++;
+    c.dayTokens += tokens;
+    c.monthTokens += tokens;
+}
+
+// True when the provider has a configured cap that is already reached.
+bool quotaHitLocked(const AppState& st, const std::string& id) {
+    auto qit = st.settings.quotas.find(id);
+    if (qit == st.settings.quotas.end()) return false;
+    const QuotaCfg& q = qit->second;
+    auto uit = st.quotaUsed.find(id);
+    if (uit == st.quotaUsed.end()) return false;
+    const QuotaCounter& c = uit->second;
+    if (q.dailyReq > 0 && c.dayReq >= q.dailyReq) return true;
+    if (q.dailyTokens > 0 && c.dayTokens >= q.dailyTokens) return true;
+    if (q.monthlyReq > 0 && c.monthReq >= q.monthlyReq) return true;
+    if (q.monthlyTokens > 0 && c.monthTokens >= q.monthlyTokens) return true;
+    return false;
+}
+
 // Picks a vision-capable provider/model pair to front image-bearing requests.
 std::vector<Candidate> supportedPicks(AppState& st, const std::vector<CapPick>& picks) {
     std::vector<Candidate> out;
@@ -228,6 +291,7 @@ std::vector<Candidate> supportedPicks(AppState& st, const std::vector<CapPick>& 
         ProviderCfg cfg = providerCfg(st, c.provider);
         if (!cfg.enabled) continue;
         if (cfg.key.empty() && !p.keyless) continue;
+        if (quotaBlocked(st, c.provider)) continue;
         out.push_back({c.provider, c.model});
     }
     return out;
@@ -687,7 +751,7 @@ std::vector<Candidate> resolveCandidates(AppState& st, const std::vector<std::st
             std::string model = entry.substr(colon + 1);
             Provider known;
             if (findAnyProvider(st, prov, known) && !model.empty()) {
-                add(prov, model);
+                if (!quotaBlocked(st, prov)) add(prov, model);
                 continue;
             }
         }
@@ -697,6 +761,7 @@ std::vector<Candidate> resolveCandidates(AppState& st, const std::vector<std::st
             ProviderCfg cfg = providerCfg(st, p.id);
             if (!cfg.enabled) continue;
             if (cfg.key.empty() && !p.keyless) continue;
+            if (quotaBlocked(st, p.id)) continue;
             add(p.id, entry);
             if (++added >= 10) break;
         }
@@ -991,6 +1056,13 @@ int estTokens(const std::string& s) { return (int)(s.size() / 4) + 1; }
 // ---------- UI request handlers ----------
 
 json settingsJson(const Settings& s) {
+    json quotas = json::object();
+    for (auto& [id, q] : s.quotas)
+        if (q.dailyReq || q.dailyTokens || q.monthlyReq || q.monthlyTokens)
+            quotas[id] = json{{"dailyReq", q.dailyReq},
+                              {"dailyTokens", q.dailyTokens},
+                              {"monthlyReq", q.monthlyReq},
+                              {"monthlyTokens", q.monthlyTokens}};
     return json{{"chain", s.chain},
                 {"temperature", s.temperature},
                 {"maxTokens", s.maxTokens},
@@ -1007,7 +1079,9 @@ json settingsJson(const Settings& s) {
                 {"autoStartServer", s.autoStartServer},
                 {"visionFallback", s.visionFallback},
                 {"runAtLogin", s.runAtLogin},
-                {"autoUpdate", s.autoUpdate}};
+                {"autoUpdate", s.autoUpdate},
+                {"catalogFeed", s.catalogFeed},
+                {"quotas", quotas}};
 }
 
 ChatParams chatParamsFrom(const json& in, const Settings& s) {
@@ -1180,6 +1254,23 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
             setRunAtLogin(s.runAtLogin);
         }
         if (in.contains("autoUpdate") && in["autoUpdate"].is_boolean()) s.autoUpdate = in["autoUpdate"].get<bool>();
+        if (in.contains("catalogFeed") && in["catalogFeed"].is_boolean()) s.catalogFeed = in["catalogFeed"].get<bool>();
+        if (in.contains("quotas") && in["quotas"].is_object()) {
+            s.quotas.clear();
+            for (auto& [id, q] : in["quotas"].items()) {
+                if (!q.is_object() || id.empty() || id.size() > 64) continue;
+                auto num = [&](const char* k) {
+                    if (!q.contains(k) || !q[k].is_number()) return 0;
+                    return std::clamp(q[k].get<int>(), 0, 100000000);
+                };
+                QuotaCfg qc;
+                qc.dailyReq = num("dailyReq");
+                qc.dailyTokens = num("dailyTokens");
+                qc.monthlyReq = num("monthlyReq");
+                qc.monthlyTokens = num("monthlyTokens");
+                if (qc.dailyReq || qc.dailyTokens || qc.monthlyReq || qc.monthlyTokens) s.quotas[id] = qc;
+            }
+        }
         if (in.contains("lastProvider") && in["lastProvider"].is_string()) s.lastProvider = in["lastProvider"].get<std::string>();
         if (in.contains("lastModel") && in["lastModel"].is_string()) s.lastModel = in["lastModel"].get<std::string>();
         // Binding to all interfaces with no token would expose the API to the LAN.
@@ -1189,6 +1280,10 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         settingsOut = settingsJson(s);
     }
     appSave(st);
+    {
+        std::lock_guard<std::mutex> qlk(st.quotaMtx);
+        quotaSaveLocked(st);
+    }
 
     std::string restartErr;
     bool restarted = false;
@@ -2538,8 +2633,14 @@ void recordUsage(AppState& st, const UsageEvent& ev) {
     }
     st.usage.push_front(ev);
     while (st.usage.size() > 200) st.usage.pop_back();
-    if (ev.status >= 200 && ev.status < 300 && !ev.provider.empty()) st.usageToday[ev.provider] += 1;
+    bool ok = ev.status >= 200 && ev.status < 300 && !ev.provider.empty();
+    if (ok) st.usageToday[ev.provider] += 1;
     usageSaveLocked(st);
+    {
+        std::lock_guard<std::mutex> qlk(st.quotaMtx);
+        quotaAddLocked(st, ev.provider, ev.inTokens + ev.outTokens, ok);
+        quotaSaveLocked(st);
+    }
 }
 
 // true when a > b, comparing dotted numeric components (leading "v" ignored).
@@ -2680,6 +2781,198 @@ void checkForUpdate(AppState& st) {
 }
 
 
+// ---------- live catalog feed ----------
+
+namespace {
+
+const char* kCatalogDefaultUrl = "https://raw.githubusercontent.com/rfhwef/XreeAI/main/catalog.json";
+
+bool validProviderId(const std::string& id) {
+    if (id.size() < 2 || id.size() > 32) return false;
+    if (!(id[0] >= 'a' && id[0] <= 'z')) return false;
+    for (char c : id)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    return true;
+}
+
+bool safeHttpsUrl(const std::string& u) {
+    return u.rfind("https://", 0) == 0 && u.size() <= 400 && u.find_first_of(" \r\n\t") == std::string::npos &&
+           u.find('{') == std::string::npos;
+}
+
+std::string shortStr(const json& j, const char* key, size_t cap) {
+    if (!j.contains(key) || !j[key].is_string()) return "";
+    std::string s = j[key].get<std::string>();
+    if (s.size() > cap) s.resize(cap);
+    return s;
+}
+
+// Rebuilds the catalog from the compiled registry plus the feed's overrides.
+// Anything that does not validate is dropped; the compiled registry stays intact.
+bool installCatalogFeed(AppState& st, const json& feed, bool persist, std::string& err) {
+    if (!feed.is_object() || !feed.contains("providers") || !feed["providers"].is_array()) {
+        err = "feed has no providers array";
+        return false;
+    }
+    if (feed["providers"].size() > 500) {
+        err = "feed too large";
+        return false;
+    }
+    std::vector<json> entries;
+    for (auto& e : feed["providers"]) {
+        if (!e.is_object()) continue;
+        std::string id = shortStr(e, "id", 32);
+        if (!validProviderId(id)) continue;
+        std::string kind = shortStr(e, "kind", 16);
+        std::string api = shortStr(e, "api", 16);
+        std::string auth = shortStr(e, "auth", 16);
+        std::string name = shortStr(e, "name", 80);
+        std::string base = shortStr(e, "base", 400);
+        if (!kind.empty() && kind != "chat" && kind != "horde" && kind != "search" && kind != "tts" &&
+            kind != "vector" && kind != "other")
+            continue;
+        if (!api.empty() && api != "openai" && api != "anthropic") continue;
+        if (!auth.empty() && auth != "bearer" && auth != "x-api-key" && auth != "apikey" && auth != "query" &&
+            auth != "none")
+            continue;
+        if (!base.empty() && !safeHttpsUrl(base) && base.find("{account_id}") == std::string::npos) continue;
+        if (!name.empty() && name.size() < 2) continue;
+        entries.push_back(e);
+    }
+    if (entries.empty()) {
+        err = "no valid provider entries in feed";
+        return false;
+    }
+
+    std::vector<Provider> next = providerRegistry();
+    std::vector<std::string> addedIds;
+    for (auto& e : entries) {
+        std::string id = shortStr(e, "id", 32);
+        Provider* slot = nullptr;
+        for (auto& p : next)
+            if (p.id == id) {
+                slot = &p;
+                break;
+            }
+        Provider fresh;
+        if (!slot) {
+            // Feed-only providers must be usable on their own.
+            fresh.id = id;
+            fresh.name = shortStr(e, "name", 80);
+            fresh.base = shortStr(e, "base", 400);
+            fresh.auth = shortStr(e, "auth", 16);
+            fresh.kind = shortStr(e, "kind", 16);
+            fresh.api = shortStr(e, "api", 16);
+            if (fresh.name.empty() || fresh.base.empty() || fresh.kind.empty()) continue;
+            if (!e.contains("auth") || fresh.auth.empty()) fresh.auth = "bearer";
+            if (!e.contains("api") || fresh.api.empty()) fresh.api = "openai";
+            next.push_back(fresh);
+            addedIds.push_back(id);
+            continue;
+        }
+        if (e.contains("name") && !fresh.name.empty()) slot->name = shortStr(e, "name", 80);
+        if (e.contains("base")) {
+            std::string b = shortStr(e, "base", 400);
+            if (b.empty() || safeHttpsUrl(b) || b.find("{account_id}") != std::string::npos) slot->base = b;
+        }
+        if (e.contains("auth") && !fresh.auth.empty()) slot->auth = shortStr(e, "auth", 16);
+        if (e.contains("kind") && !fresh.kind.empty()) slot->kind = shortStr(e, "kind", 16);
+        if (e.contains("api") && !fresh.api.empty()) slot->api = shortStr(e, "api", 16);
+        if (e.contains("keysUrl")) slot->keysUrl = shortStr(e, "keysUrl", 300);
+        if (e.contains("note")) slot->note = shortStr(e, "note", 240);
+        if (e.contains("keyless") && e["keyless"].is_boolean()) slot->keyless = e["keyless"].get<bool>();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st.catalogMtx);
+        st.catalog = std::move(next);
+        st.catalogUpdated = shortStr(feed, "updated", 32);
+        st.catalogFetchedAt = nowMs();
+        st.catalogError.clear();
+    }
+    if (!addedIds.empty()) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        for (auto& id : addedIds)
+            if (!st.providers.count(id)) st.providers[id] = ProviderCfg{};
+    }
+    if (persist)
+        writeFileAtomic(pathJoin(st.dataDir, "catalog.json"),
+                        json{{"fetchedAt", nowIso()}, {"feed", feed}}.dump());
+    return true;
+}
+
+}  // namespace
+
+void fetchCatalog(AppState& st, bool force, std::string* errOut) {
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (!st.settings.catalogFeed && !force) return;
+    }
+    std::string url = kCatalogDefaultUrl;
+    if (const char* env = std::getenv("XREE_CATALOG_URL"))
+        if (*env) url = env;
+    HttpReq r;
+    r.method = "GET";
+    r.url = url;
+    r.headers.push_back({"User-Agent", std::string("XreeAI/") + XREE_VERSION});
+    r.headers.push_back({"Accept", "application/json"});
+    r.headers.push_back({"Cache-Control", "no-cache"});
+    r.receiveTimeoutMs = 12000;
+    HttpResp hr = httpRequest(r);
+    std::string err;
+    bool ok = false;
+    if (hr.status != 200) {
+        err = "catalog HTTP " + std::to_string(hr.status);
+    } else if (hr.body.size() > 512 * 1024) {
+        err = "catalog too large";
+    } else {
+        try {
+            json feed = json::parse(hr.body);
+            if (feed.contains("schema") && feed["schema"].is_number() && feed["schema"].get<int>() != 1)
+                err = "unsupported catalog schema";
+            else
+                ok = installCatalogFeed(st, feed, true, err);
+        } catch (...) {
+            err = "catalog is not valid JSON";
+        }
+    }
+    if (!ok) {
+        std::lock_guard<std::mutex> lk(st.catalogMtx);
+        st.catalogError = err;
+    }
+    if (errOut) *errOut = ok ? "" : err;
+}
+
+bool quotaBlocked(AppState& st, const std::string& id, std::string* why) {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    auto qit = st.settings.quotas.find(id);
+    if (qit == st.settings.quotas.end()) return false;
+    std::lock_guard<std::mutex> qlk(st.quotaMtx);
+    if (!quotaHitLocked(st, id)) return false;
+    if (why) *why = id + " is paused — quota cap reached";
+    return true;
+}
+
+json quotaStatusJson(AppState& st) {
+    json out = json::object();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    std::lock_guard<std::mutex> qlk(st.quotaMtx);
+    for (auto& [id, q] : st.settings.quotas) {
+        auto& c = st.quotaUsed[id];
+        quotaRollLocked(c);
+        out[id] = json{{"dailyReq", q.dailyReq},
+                       {"dailyTokens", q.dailyTokens},
+                       {"monthlyReq", q.monthlyReq},
+                       {"monthlyTokens", q.monthlyTokens},
+                       {"dayReq", c.dayReq},
+                       {"dayTokens", c.dayTokens},
+                       {"monthReq", c.monthReq},
+                       {"monthTokens", c.monthTokens},
+                       {"blocked", quotaHitLocked(st, id)}};
+    }
+    return out;
+}
+
 ProviderCfg providerCfg(AppState& st, const std::string& id) {
     std::lock_guard<std::mutex> lk(st.mtx);
     auto it = st.providers.find(id);
@@ -2725,6 +3018,14 @@ json appStateJson(AppState& st) {
         std::lock_guard<std::mutex> lk(st.mtx);
         if (!st.updateTag.empty()) upd = json{{"latest", st.updateTag}, {"url", st.updateUrl}};
     }
+    json catalog;
+    {
+        std::lock_guard<std::mutex> lk(st.catalogMtx);
+        catalog = json{{"count", (int)st.catalog.size()},
+                       {"updated", st.catalogUpdated},
+                       {"fetchedAt", st.catalogFetchedAt},
+                       {"error", st.catalogError}};
+    }
     json state = {{"app", "XreeAI"},
                   {"version", XREE_VERSION},
                   {"uiPort", st.uiPort},
@@ -2733,6 +3034,8 @@ json appStateJson(AppState& st) {
                   {"settings", settings},
                   {"chain", S.chain},
                   {"update", upd},
+                  {"catalog", catalog},
+                  {"quotaUsed", quotaStatusJson(st)},
                   {"providers", providers}};
     return state;
 }
@@ -2741,7 +3044,8 @@ void appInit(AppState& st, const std::string& dataDir) {
     st.dataDir = dataDir;
     ensureDir(dataDir);
     st.configPath = pathJoin(dataDir, "config.json");
-    for (auto& p : providerRegistry()) st.providers[p.id] = ProviderCfg{};
+    st.catalog = providerRegistry();
+    for (auto& p : st.catalog) st.providers[p.id] = ProviderCfg{};
 
     std::string raw = readFile(st.configPath);
     if (!raw.empty()) {
@@ -2772,6 +3076,21 @@ void appInit(AppState& st, const std::string& dataDir) {
             if (s.contains("visionFallback") && s["visionFallback"].is_boolean()) S.visionFallback = s["visionFallback"].get<bool>();
             if (s.contains("runAtLogin") && s["runAtLogin"].is_boolean()) S.runAtLogin = s["runAtLogin"].get<bool>();
             if (s.contains("autoUpdate") && s["autoUpdate"].is_boolean()) S.autoUpdate = s["autoUpdate"].get<bool>();
+            if (s.contains("catalogFeed") && s["catalogFeed"].is_boolean()) S.catalogFeed = s["catalogFeed"].get<bool>();
+            if (s.contains("quotas") && s["quotas"].is_object()) {
+                for (auto& [id, q] : s["quotas"].items()) {
+                    if (!q.is_object() || !validProviderId(id)) continue;
+                    QuotaCfg qc;
+                    auto num = [&](const char* k) {
+                        return q.contains(k) && q[k].is_number() ? std::clamp(q[k].get<int>(), 0, 100000000) : 0;
+                    };
+                    qc.dailyReq = num("dailyReq");
+                    qc.dailyTokens = num("dailyTokens");
+                    qc.monthlyReq = num("monthlyReq");
+                    qc.monthlyTokens = num("monthlyTokens");
+                    if (qc.dailyReq || qc.dailyTokens || qc.monthlyReq || qc.monthlyTokens) S.quotas[id] = qc;
+                }
+            }
         }
         if (j.contains("providers") && j["providers"].is_object()) {
             for (auto& [k, v] : j["providers"].items()) {
@@ -2842,8 +3161,46 @@ void appInit(AppState& st, const std::string& dataDir) {
         } catch (...) {
         }
     }
+    std::string quotaRaw = readFile(pathJoin(dataDir, "quota.json"));
+    if (!quotaRaw.empty()) {
+        try {
+            json q = json::parse(quotaRaw);
+            if (q.contains("used") && q["used"].is_object()) {
+                std::lock_guard<std::mutex> lk(st.quotaMtx);
+                for (auto& [id, v] : q["used"].items()) {
+                    if (!v.is_object() || !validProviderId(id)) continue;
+                    QuotaCounter c;
+                    c.day = v.value("day", std::string(""));
+                    c.month = v.value("month", std::string(""));
+                    c.dayReq = v.value("dayReq", 0);
+                    c.dayTokens = v.value("dayTok", 0);
+                    c.monthReq = v.value("monthReq", 0);
+                    c.monthTokens = v.value("monthTok", 0);
+                    quotaRollLocked(c);
+                    st.quotaUsed[id] = c;
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    // Feed cache applies before any request can route; the network refresh runs
+    // in the background and replaces it when it lands.
+    std::string cacheRaw = readFile(pathJoin(dataDir, "catalog.json"));
+    if (!cacheRaw.empty()) {
+        try {
+            json c = json::parse(cacheRaw);
+            if (c.contains("feed") && c["feed"].is_object()) {
+                std::string cerr;
+                installCatalogFeed(st, c["feed"], false, cerr);
+            }
+        } catch (...) {
+        }
+    }
+
     if (st.settings.runAtLogin) setRunAtLogin(true);
     std::thread([&st] { checkForUpdate(st); }).detach();
+    std::thread([&st] { fetchCatalog(st, false); }).detach();
 }
 
 void appSave(AppState& st) {
@@ -2901,6 +3258,20 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         }
         if (path == "/api/state" && req.method == "GET") {
             resp.sendJson(200, appStateJson(st).dump());
+            return;
+        }
+        if (path == "/api/catalog/refresh" && req.method == "POST") {
+            std::string err;
+            fetchCatalog(st, true, &err);
+            json cat;
+            {
+                std::lock_guard<std::mutex> lk(st.catalogMtx);
+                cat = json{{"count", (int)st.catalog.size()},
+                           {"updated", st.catalogUpdated},
+                           {"fetchedAt", st.catalogFetchedAt},
+                           {"error", st.catalogError}};
+            }
+            resp.sendJson(200, json{{"ok", err.empty()}, {"error", err}, {"catalog", cat}}.dump());
             return;
         }
         if (path == "/api/config" && req.method == "POST") {

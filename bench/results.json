@@ -1,0 +1,43 @@
+{
+  "generated": "2026-12-02T06:45:47Z",
+  "machine": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "Intel64 Family 6 Model 154 Stepping 4, GenuineIntel",
+    "python": "3.14.6"
+  },
+  "xreeai": {
+    "binary_bytes": 3978887,
+    "cold_start_ms": {
+      "median": 226.0,
+      "runs": [
+        247.5,
+        226.0,
+        217.8,
+        231.4,
+        224.1
+      ]
+    },
+    "idle_working_set_mb": 15.4,
+    "ui_html_bytes": 75750,
+    "local_http_ms": {
+      "p50": 3.71,
+      "p95": 24.93,
+      "p99": 27.99
+    },
+    "version": "1.4.0"
+  },
+  "node_baseline": {
+    "cold_start_ms": {
+      "median": 229.2,
+      "runs": [
+        235.1,
+        221.4,
+        228.5,
+        243.4,
+        229.2
+      ]
+    },
+    "idle_working_set_mb": 49.4,
+    "note": "Minimal Node 3-line JSON server; the floor an interpreter-based router pays before any routing code."
+  }
+}

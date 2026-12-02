@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XreeAI — one local endpoint, every free model</title>
+<meta name="description" content="A native Windows router that puts ~94 free AI providers behind one OpenAI/Anthropic-compatible endpoint. Single exe. Automatic failover. Live catalog feed.">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d12; --panel: #12151d; --line: #1f2430;
+    --text: #dfe3ee; --dim: #8a93a8; --dim2: #5d667a;
+    --accent: #7aa2ff; --good: #6ee7a8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 72px 24px 80px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { font-size: 34px; margin: 0 0 10px; letter-spacing: -0.02em; }
+  .logo { color: var(--accent); }
+  p { color: var(--dim); }
+  .lead { font-size: 18px; color: var(--text); max-width: 620px; }
+  h2 { font-size: 16px; margin: 44px 0 12px; color: var(--text); letter-spacing: -0.01em; }
+  pre, code { font: inherit; background: #0e1118; border: 1px solid var(--line); border-radius: 6px; }
+  pre { padding: 14px 16px; overflow-x: auto; font-size: 14px; }
+  code { padding: 1px 6px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  .panel h3 { margin: 0 0 6px; font-size: 14px; color: var(--text); }
+  .panel p { margin: 0; font-size: 13px; color: var(--dim2); }
+  ul { color: var(--dim); padding-left: 20px; }
+  li { margin: 6px 0; }
+  footer { margin-top: 56px; color: var(--dim2); font-size: 12px; border-top: 1px solid var(--line); padding-top: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="logo">XreeAI</span></h1>
+  <p class="lead">One local endpoint. Every free model. A single native Windows exe that routes chat across ~94 free AI providers with automatic failover.</p>
+  <p>A local OpenAI + Anthropic compatible API on <code>127.0.0.1:8789/v1</code>. Your tools talk to Xree; Xree finds a provider that answers.</p>
+
+  <h2>Install</h2>
+  <pre><code>winget install rfhwef.XreeAI
+
+scoop bucket add rfhwef https://github.com/rfhwef/scoop-bucket
+scoop install xreeai</code></pre>
+  <p>Or take <code>XreeAI.exe</code> from the <a href="https://github.com/rfhwef/XreeAI/releases">releases page</a> and run it. No installer, no runtime.</p>
+
+  <h2>What it does</h2>
+  <div class="grid">
+    <div class="panel"><h3>Failover chain</h3><p>Point any client at one base URL. On a 429, a timeout, or a dead key it moves to the next provider mid-request.</p></div>
+    <div class="panel"><h3>Live catalog feed</h3><p>New free providers and model fixes arrive at startup from a signed-off JSON feed. No rebuild to pick them up.</p></div>
+    <div class="panel"><h3>Quota caps</h3><p>Set a daily or monthly request/token cap per provider. At the cap the provider pauses itself and the chain skips it.</p></div>
+    <div class="panel"><h3>Seven-tool setup</h3><p>One click generates the config for Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code and Pi.</p></div>
+    <div class="panel"><h3>Native Windows</h3><p>Tray icon, global hotkey, headless mode, portable data dir. Ctrl+Alt+X opens the UI.</p></div>
+    <div class="panel"><h3>Small by design</h3><p>~3.8&nbsp;MB exe, ~15&nbsp;MB idle. Measured, raw runs published.</p></div>
+  </div>
+
+  <h2>Benchmark</h2>
+  <p>Binary size, cold start, idle memory and loopback latency, with the script and raw runs on the same page: <a href="bench/">the benchmark</a>.</p>
+
+  <h2>Links</h2>
+  <ul>
+    <li><a href="https://github.com/rfhwef/XreeAI">Repository</a> — source, issues, releases</li>
+    <li><a href="https://github.com/rfhwef/XreeAI/blob/main/catalog.json">catalog.json</a> — the live provider feed</li>
+    <li><a href="bench/">Benchmark</a> — reproducible numbers</li>
+  </ul>
+
+  <footer>MIT · built for one operator, shipped for anyone.</footer>
+</div>
+</body>
+</html>

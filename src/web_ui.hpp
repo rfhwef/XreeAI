@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef XREE_VERSION
-#define XREE_VERSION "1.3.1"
+#define XREE_VERSION "1.4.0"
 #endif
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
@@ -221,6 +221,14 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
 .stabs{display:flex;gap:4px;margin-bottom:12px;flex-wrap:wrap}
 .stabs button{background:var(--panel2);border:1px solid var(--line);color:var(--dim);border-radius:7px;padding:5px 12px;font-size:12px}
 .stabs button.active{color:var(--text);border-color:var(--line2);background:var(--panel3)}
+.quota-grid{display:flex;flex-direction:column;gap:6px;min-width:640px}
+.quota-wrap{overflow-x:auto}
+.qrow{display:grid;grid-template-columns:1.3fr repeat(4,1fr) 84px;gap:8px;align-items:center}
+.qrow input{width:100%;padding:5px 7px;font-size:12px}
+.qhead{font-size:10px;letter-spacing:.8px;text-transform:uppercase;color:var(--dim2);font-weight:600}
+.qname{font-size:12px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qused{font-size:10.5px;color:var(--dim2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.qpaused{color:#ff8b96}
 .endpoint{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--dim);padding:7px 0;border-bottom:1px solid var(--line)}
 .endpoint:last-child{border-bottom:0}
 .endpoint .m{color:var(--ok);font-size:10px;width:44px;flex:none}
@@ -438,6 +446,26 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         </div>
         <pre class="snippet" id="snippet"></pre>
       </div>
+      <div class="card">
+        <div class="h2">One-click client setup</div>
+        <div class="sub">Copy a ready config for the tool you use. Model <code>auto</code> routes through your chain; <code>provider:model</code> pins one route.</div>
+        <div class="stabs" id="clientTabs">
+          <button data-client="claude" class="active">Claude Code</button>
+          <button data-client="qoder">Qoder</button>
+          <button data-client="opencode">OpenCode</button>
+          <button data-client="kilo">Kilo Code</button>
+          <button data-client="cline">Cline</button>
+          <button data-client="roo">Roo Code</button>
+          <button data-client="pi">Pi</button>
+        </div>
+        <div class="sub" id="clientDesc" style="margin:0 0 10px"></div>
+        <pre class="snippet" id="clientSnip"></pre>
+        <div class="row" style="margin-top:12px;gap:8px">
+          <button class="btn sm" id="clientCopy">Copy config</button>
+          <button class="btn ghost sm" id="clientDownload">Download file</button>
+          <span class="count" id="clientMsg"></span>
+        </div>
+      </div>
     </div></div>
   </section>
 
@@ -494,7 +522,20 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         <label class="toggle" style="margin-top:12px">
           <input type="checkbox" id="setAutoUpdate"><span class="track"></span><span class="txt">Auto-update — replace the exe with a newer release at startup (data/ and keys are kept)</span>
         </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setCatalog"><span class="track"></span><span class="txt">Live catalog feed — pick up new providers and model fixes at startup, free</span>
+        </label>
+        <div class="row" style="margin-top:10px;gap:10px;align-items:center">
+          <button class="btn ghost sm" id="catalogRefresh">Refresh catalog now</button>
+          <span class="count" id="catalogMsg"></span>
+        </div>
         <div class="row" style="margin-top:16px"><button class="btn" id="saveSettings">Save settings</button><span class="count" id="setMsg"></span></div>
+      </div>
+      <div class="card">
+        <div class="h2">Provider quotas</div>
+        <div class="sub">Leave a field at 0 for unlimited. Counted per provider for today and this calendar month (UTC). A provider that reaches a cap is skipped by the chain until the period rolls over, so a free tier never turns into a wall of 429s.</div>
+        <div class="quota-grid" id="quotaList"></div>
+        <div class="row" style="margin-top:14px"><button class="btn ghost sm" id="quotaSave">Save quotas</button><span class="count" id="quotaMsg"></span></div>
       </div>
       <div class="card">
         <div class="h2">Storage</div>
@@ -518,7 +559,8 @@ const S = {
   abort: null,
   mode: localStorage.getItem('xree.mode') || 'chain',
   modelByProvider: {},
-  snippet: 'openai'
+  snippet: 'openai',
+  client: 'claude'
 };
 
 function toast(msg, kind) {
@@ -569,6 +611,9 @@ async function loadState() {
   $('#setVision').checked = st.visionFallback !== false;
   $('#setLogin').checked = !!st.runAtLogin;
   $('#setAutoUpdate').checked = st.autoUpdate !== false;
+  $('#setCatalog').checked = st.catalogFeed !== false;
+  renderCatalogStatus();
+  renderQuotas();
   renderUpdate();
   $('#srvPort').value = st.apiPort;
   $('#srvHost').value = st.apiHost || '127.0.0.1';
@@ -1129,6 +1174,76 @@ function renderSearchSelect() {
 }
 
 $('#chainBox').addEventListener('input', renderChainPreview);
+
+function renderCatalogStatus() {
+  const c = (S.state && S.state.catalog) || {};
+  let txt = (c.count || 0) + ' providers';
+  if (c.updated) txt += ' · feed ' + c.updated;
+  if (c.error) txt += ' · ' + c.error;
+  $('#catalogMsg').textContent = txt;
+  $('#catalogMsg').className = 'count' + (c.error ? ' qpaused' : '');
+}
+
+$('#catalogRefresh').addEventListener('click', async () => {
+  $('#catalogMsg').textContent = 'refreshing…';
+  try {
+    const j = await (await fetch('/api/catalog/refresh', { method: 'POST' })).json();
+    if (j.ok) toast('catalog refreshed · ' + j.catalog.count + ' providers', 'ok');
+    else toast(j.error || 'catalog refresh failed', 'bad');
+  } catch (e) { toast('catalog refresh failed', 'bad'); }
+  await refreshState();
+  renderCatalogStatus();
+});
+
+function renderQuotas() {
+  if (!S.state) return;
+  const quotas = S.state.settings.quotas || {};
+  const used = S.state.quotaUsed || {};
+  const rows = S.state.providers.filter(p => {
+    if (p.kind !== 'chat' && p.kind !== 'horde') return false;
+    return p.enabled || quotas[p.id] || used[p.id];
+  });
+  if (!rows.length) {
+    $('#quotaList').innerHTML = '<div class="note">Enable a provider first — quotas apply to enabled chat providers.</div>';
+    return;
+  }
+  let html = '<div class="qhead qrow"><span>Provider</span><span>Per day: requests</span><span>Per day: tokens</span><span>Per month: requests</span><span>Per month: tokens</span><span>Today / month</span></div>';
+  for (const p of rows) {
+    const q = quotas[p.id] || {};
+    const u = used[p.id] || {};
+    const cell = (k, v) => '<input type="number" min="0" step="1" data-quota="' + esc(p.id) + '" data-k="' + k + '" value="' + (v || 0) + '">';
+    html += '<div class="qrow">' +
+      '<span class="qname" title="' + esc(p.note || '') + '">' + esc(p.name) + '</span>' +
+      cell('dailyReq', q.dailyReq) + cell('dailyTokens', q.dailyTokens) +
+      cell('monthlyReq', q.monthlyReq) + cell('monthlyTokens', q.monthlyTokens) +
+      '<span class="qused' + (u.blocked ? ' qpaused' : '') + '">' +
+        (u.dayReq || 0) + ' / ' + (u.monthReq || 0) + (u.blocked ? ' · paused' : '') +
+      '</span></div>';
+  }
+  $('#quotaList').innerHTML = '<div class="quota-wrap">' + html + '</div>';
+}
+
+$('#quotaSave').addEventListener('click', async () => {
+  const quotas = {};
+  $$('#quotaList input[data-quota]').forEach(inp => {
+    const id = inp.dataset.quota, k = inp.dataset.k;
+    const v = Math.max(0, Math.floor(+inp.value || 0));
+    if (!quotas[id]) quotas[id] = { dailyReq: 0, dailyTokens: 0, monthlyReq: 0, monthlyTokens: 0 };
+    quotas[id][k] = v;
+  });
+  for (const id of Object.keys(quotas)) {
+    const q = quotas[id];
+    if (!q.dailyReq && !q.dailyTokens && !q.monthlyReq && !q.monthlyTokens) delete quotas[id];
+  }
+  const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quotas }) });
+  const j = await r.json();
+  if (j.ok) {
+    S.state.settings = j.settings;
+    renderQuotas();
+    toast('quota caps saved', 'ok');
+  } else toast('save failed', 'bad');
+});
+
 $('#saveSettings').addEventListener('click', async () => {
   const chain = $('#chainBox').value.split('\n').map(s => s.trim()).filter(Boolean);
   const body = {
@@ -1141,7 +1256,8 @@ $('#saveSettings').addEventListener('click', async () => {
     searchProvider: $('#setSearchProv').value,
     visionFallback: $('#setVision').checked,
     runAtLogin: $('#setLogin').checked,
-    autoUpdate: $('#setAutoUpdate').checked
+    autoUpdate: $('#setAutoUpdate').checked,
+    catalogFeed: $('#setCatalog').checked
   };
   const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
@@ -1180,6 +1296,7 @@ function renderServer() {
     ep.innerHTML = '<div class="note">Start the server to expose OpenAI (<code>/v1/chat/completions</code>) and Anthropic (<code>/v1/messages</code>) compatible endpoints.</div>';
   }
   renderSnippet();
+  if (typeof renderClient === 'function') renderClient();
 }
 function epRow(m, u) {
   return '<div class="endpoint"><span class="m">' + m + '</span><code>' + esc(u) + '</code><button class="copy" data-copy="' + esc(u) + '">copy</button></div>';
@@ -1221,6 +1338,8 @@ async function refreshState() {
   renderProviders();
   renderProviderSelect();
   renderSearchSelect();
+  renderQuotas();
+  renderCatalogStatus();
 }
 
 function renderSnippet() {
@@ -1283,6 +1402,126 @@ $('#snipTabs').addEventListener('click', e => {
 });
 $('#srvPort').addEventListener('input', renderSnippet);
 $('#srvToken').addEventListener('input', renderSnippet);
+/* ---------------- one-click client setup ---------------- */
+const CLIENT_DEFS = {
+  claude: {
+    file: 'claude-settings.json', lang: 'json',
+    desc: 'Paste into ~/.claude/settings.json (create it if missing), then restart Claude Code. The env block overrides Anthropic for that user.',
+    body: (base, token) => JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: base,
+        ANTHROPIC_AUTH_TOKEN: token,
+        ANTHROPIC_MODEL: 'auto'
+      }
+    }, null, 2)
+  },
+  qoder: {
+    file: 'qoder-model.txt', lang: 'text',
+    desc: 'In Qoder open Settings → Models → add a custom model, choose OpenAI-compatible, and paste these three fields.',
+    body: (base, token) => 'Base URL:  ' + base + '/v1\nAPI key:   ' + token + '\nModel:     auto\n'
+  },
+  opencode: {
+    file: 'opencode.json', lang: 'json',
+    desc: 'Save as opencode.json in the project root (or ~/.config/opencode/opencode.json for every project), then restart OpenCode.',
+    body: (base, token) => JSON.stringify({
+      '$schema': 'https://opencode.ai/config.json',
+      provider: {
+        xreeai: {
+          npm: '@ai-sdk/openai-compatible',
+          name: 'XreeAI',
+          options: { baseURL: base + '/v1', apiKey: token },
+          models: { auto: { name: 'XreeAI auto' } }
+        }
+      },
+      model: 'xreeai/auto'
+    }, null, 2)
+  },
+  kilo: {
+    file: 'vscode-settings.json', lang: 'json',
+    desc: 'Merge into your VS Code settings.json (current user). In Kilo Code this selects the OpenAI-compatible provider.',
+    body: (base, token) => JSON.stringify({
+      'kilo-code.apiProvider': 'openai',
+      'kilo-code.openAiBaseUrl': base + '/v1',
+      'kilo-code.openAiApiKey': token,
+      'kilo-code.openAiModelId': 'auto'
+    }, null, 2)
+  },
+  cline: {
+    file: 'vscode-settings.json', lang: 'json',
+    desc: 'Merge into your VS Code settings.json (current user). In Cline this selects the OpenAI-compatible provider.',
+    body: (base, token) => JSON.stringify({
+      'cline.apiProvider': 'openai',
+      'cline.openAiBaseUrl': base + '/v1',
+      'cline.openAiApiKey': token,
+      'cline.openAiModelId': 'auto'
+    }, null, 2)
+  },
+  roo: {
+    file: 'vscode-settings.json', lang: 'json',
+    desc: 'Merge into your VS Code settings.json (current user). In Roo Code this selects the OpenAI-compatible provider.',
+    body: (base, token) => JSON.stringify({
+      'roo-cline.apiProvider': 'openai',
+      'roo-cline.openAiBaseUrl': base + '/v1',
+      'roo-cline.openAiApiKey': token,
+      'roo-cline.openAiModelId': 'auto'
+    }, null, 2)
+  },
+  pi: {
+    file: 'pi-env.txt', lang: 'text',
+    desc: 'Environment for any OpenAI-compatible CLI or agent (Pi, aider, llm, scripts). Set these before launching the tool.',
+    body: (base, token) => 'OPENAI_BASE_URL=' + base + '/v1\nOPENAI_API_KEY=' + token + '\n'
+  }
+};
+
+function clientFields() {
+  const st = S.state.settings;
+  const host = st.apiHost === '0.0.0.0' ? '127.0.0.1' : st.apiHost;
+  return {
+    base: 'http://' + host + ':' + st.apiPort,
+    token: st.apiToken || 'xree-local'
+  };
+}
+
+function clientBody() {
+  const d = CLIENT_DEFS[S.client];
+  const f = clientFields();
+  return d.body(f.base, f.token);
+}
+
+function renderClient() {
+  const d = CLIENT_DEFS[S.client];
+  const st = S.state.settings;
+  let desc = d.desc;
+  if (!st.apiToken) desc += ' No bearer token is set on the server, so any key value is accepted here.';
+  $('#clientDesc').textContent = desc;
+  $('#clientSnip').textContent = '// ' + d.file + '\n' + clientBody();
+}
+
+$('#clientTabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-client]');
+  if (!b) return;
+  S.client = b.dataset.client;
+  $$('#clientTabs button').forEach(x => x.classList.toggle('active', x === b));
+  renderClient();
+});
+$('#clientCopy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(clientBody());
+    $('#clientMsg').textContent = 'copied';
+    setTimeout(() => { $('#clientMsg').textContent = ''; }, 2000);
+  } catch (e) { toast('copy blocked by the browser', 'bad'); }
+});
+$('#clientDownload').addEventListener('click', () => {
+  const d = CLIENT_DEFS[S.client];
+  const blob = new Blob([clientBody()], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = d.file;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+});
+$('#srvPort').addEventListener('input', renderClient);
+$('#srvToken').addEventListener('input', renderClient);
 
 /* ---------------- usage ---------------- */
 async function renderUsage() {

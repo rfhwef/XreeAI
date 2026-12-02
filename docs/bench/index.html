@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XreeAI benchmark — measured, not claimed</title>
+<meta name="description" content="Reproducible benchmark of the XreeAI native Windows router: binary size, cold start, idle memory, local HTTP latency. Script in the repo, raw runs on the page.">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d12;
+    --panel: #12151d;
+    --line: #1f2430;
+    --text: #dfe3ee;
+    --dim: #8a93a8;
+    --dim2: #5d667a;
+    --accent: #7aa2ff;
+    --good: #6ee7a8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .wrap { max-width: 940px; margin: 0 auto; padding: 56px 24px 80px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.02em; }
+  h2 { font-size: 17px; margin: 44px 0 12px; letter-spacing: -0.01em; }
+  p { color: var(--dim); margin: 10px 0; }
+  .sub { color: var(--dim2); font-size: 13px; margin: 0 0 36px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim2); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .val { color: var(--good); }
+  .big { font-size: 20px; }
+  code, pre {
+    font: inherit;
+    background: #0e1118;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  code { padding: 1px 6px; }
+  pre { padding: 14px 16px; overflow-x: auto; font-size: 13px; color: var(--text); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  .stat .n { font-size: 26px; letter-spacing: -0.02em; }
+  .stat .l { color: var(--dim2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .note { font-size: 13px; color: var(--dim2); }
+  .runs { color: var(--dim2); font-size: 12px; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: var(--dim); font-size: 13px; }
+  ul { color: var(--dim); padding-left: 20px; }
+  li { margin: 4px 0; }
+  .err { color: #ff8b96; }
+  footer { margin-top: 56px; color: var(--dim2); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>XreeAI benchmark</h1>
+  <p class="sub">Every number on this page was produced by the script in the repository on the machine listed below. Raw runs are shown. Re-run it yourself and diff.</p>
+
+  <div id="stats" class="grid panel" style="border:0;background:transparent;padding:0;"></div>
+
+  <h2>Measured</h2>
+  <div class="panel">
+    <table id="main-table">
+      <thead><tr><th>Metric</th><th class="num">Value</th><th>How it is measured</th></tr></thead>
+      <tbody id="main-body"><tr><td colspan="3" class="err">results.json not found — run <code>python bench/bench.py</code> from the repo root and copy the output here.</td></tr></tbody>
+    </table>
+  </div>
+
+  <h2>Methodology</h2>
+  <div class="panel">
+    <ul>
+      <li><b>Cold start</b> — wall time from <code>CreateProcess</code> to the first <code>200</code> on <code>/api/state</code>, polled every 10&nbsp;ms. Includes process creation, config load, UI bind.</li>
+      <li><b>Idle working set</b> — <code>tasklist /FO CSV</code> private working set 1&nbsp;s after the UI answers, tray and API server up.</li>
+      <li><b>Local HTTP</b> — 200 serial <code>GET /api/state</code> over loopback after warm-up; fully serial, no concurrency.</li>
+      <li><b>Binary size</b> — size of the shipped <code>XreeAI.exe</code> on disk. No installer payload, no runtime split out.</li>
+      <li><b>UI bytes</b> — the HTML document size served at <code>/</code>; the whole SPA is embedded in the exe.</li>
+      <li><b>Machine</b> — results are machine-specific. The script prints the platform and the full run list into <code>results.json</code>.</li>
+    </ul>
+    <details><summary>What this page does <i>not</i> claim</summary>
+      <ul>
+        <li>It does not benchmark any other router. The Node baseline is a 3-line JSON server, labeled as such, included only to show the floor an interpreter-based process pays before it routes anything.</li>
+        <li>Numbers are not a quality score. They describe startup cost, memory, and loopback latency of this build.</li>
+        <li>It measures local overhead, not provider latency — nothing leaves the machine during the run.</li>
+      </ul>
+    </details>
+  </div>
+
+  <h2>Reproduce</h2>
+  <div class="panel">
+    <p class="note">Requires Python 3.10+ and a built <code>build/XreeAI.exe</code>. The script runs the exe with <code>--no-browser --data &lt;tmp&gt;</code> and a dead catalog URL so every run is offline and deterministic.</p>
+    <pre><code># from the repo root
+python bench/bench.py --exe build/XreeAI.exe --runs 5 --json bench/results.json
+
+# build the exe first (MinGW-w64 g++):
+g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter \
+  -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
+  -static-libgcc -static-libstdc++ \
+  src/*.cpp -o build/XreeAI.exe \
+  -lwinhttp -lws2_32 -lshell32 -lcrypt32 -ladvapi32</code></pre>
+    <details><summary>Raw runs</summary>
+      <pre><code id="raw">loading…</code></pre>
+    </details>
+  </div>
+
+  <footer>
+    Source: <a href="https://github.com/rfhwef/XreeAI">rfhwef/XreeAI</a> · page generated from <a href="results.json">results.json</a>
+    <span id="generated"></span>
+  </footer>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const fmt = n => Number(n).toLocaleString('en-US');
+
+async function main() {
+  let j;
+  try {
+    j = await (await fetch('results.json', {cache: 'no-store'})).json();
+  } catch (e) {
+    return;
+  }
+  const x = j.xreeai || {};
+  const n = j.node_baseline || null;
+  const mb = b => (b / 1048576).toFixed(2) + ' MB';
+
+  const stats = [
+    [mb(x.binary_bytes), 'Binary size'],
+    [x.cold_start_ms ? x.cold_start_ms.median + ' ms' : '—', 'Cold start'],
+    [x.idle_working_set_mb != null ? x.idle_working_set_mb + ' MB' : '—', 'Idle memory'],
+    [x.local_http_ms ? x.local_http_ms.p50 + ' ms' : '—', 'Local HTTP p50']
+  ];
+  $('#stats').innerHTML = stats.map(([v, l]) =>
+    '<div class="stat panel"><div class="n val">' + v + '</div><div class="l">' + l + '</div></div>').join('');
+
+  const rows = [
+    ['Binary size', mb(x.binary_bytes), 'Size of the shipped exe on disk.'],
+    ['Cold start (median)', x.cold_start_ms ? x.cold_start_ms.median + ' ms' : '—',
+      'CreateProcess → first 200 on /api/state. Runs: ' + (x.cold_start_ms ? x.cold_start_ms.runs.join(', ') + ' ms' : '—')],
+    ['Idle working set', x.idle_working_set_mb != null ? x.idle_working_set_mb + ' MB' : '—',
+      'Private working set 1 s after the UI answers.'],
+    ['Local HTTP p50 / p95 / p99', x.local_http_ms ?
+      x.local_http_ms.p50 + ' / ' + x.local_http_ms.p95 + ' / ' + x.local_http_ms.p99 + ' ms' : '—',
+      '200 serial GET /api/state over loopback.'],
+    ['Embedded UI', x.ui_html_bytes ? fmt(x.ui_html_bytes) + ' bytes' : '—',
+      'HTML served at /, embedded in the exe.'],
+    ['Version', x.version || '—', 'Reported by /api/state.']
+  ];
+  if (n) {
+    rows.push(['Node baseline, cold start', n.cold_start_ms ? n.cold_start_ms.median + ' ms' : '—',
+      'Minimal 3-line Node JSON server — interpreter floor, not another router.']);
+    rows.push(['Node baseline, idle memory', n.idle_working_set_mb != null ? n.idle_working_set_mb + ' MB' : '—',
+      n.note || '']);
+  }
+  $('#main-body').innerHTML = rows.map(([m, v, h]) =>
+    '<tr><td>' + m + '</td><td class="num val">' + v + '</td><td class="note">' + h + '</td></tr>').join('');
+
+  $('#raw').textContent = JSON.stringify(j, null, 2);
+  if (j.generated) $('#generated').textContent = ' · measured ' + j.generated;
+
+  if (j.machine) {
+    const m = j.machine;
+    const meta = document.createElement('p');
+    meta.className = 'sub';
+    meta.style.margin = '16px 0 0';
+    meta.textContent = 'Machine: ' + m.platform + ' · ' + m.processor + ' · Python ' + m.python;
+    $('#stats').after(meta);
+    window.__meta = meta;
+  }
+}
+main();
+</script>
+</body>
+</html>

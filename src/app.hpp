@@ -16,6 +16,13 @@ struct ProviderCfg {
     bool enabled = false;
 };
 
+struct QuotaCfg {
+    int dailyReq = 0;       // 0 = unlimited
+    int dailyTokens = 0;
+    int monthlyReq = 0;
+    int monthlyTokens = 0;
+};
+
 struct Settings {
     std::vector<std::string> chain;
     double temperature = 0.7;
@@ -34,6 +41,8 @@ struct Settings {
     bool visionFallback = true;  // route image inputs to vision-capable models
     bool runAtLogin = false;
     bool autoUpdate = true;      // replace the exe with a newer release at startup
+    bool catalogFeed = true;     // pull the live provider/model catalog feed
+    std::map<std::string, QuotaCfg> quotas;  // per-provider caps, empty = unlimited
 };
 
 struct ModelCacheEntry {
@@ -62,6 +71,13 @@ struct UsageEvent {
     int outTokens = 0;
 };
 
+struct QuotaCounter {
+    std::string day;    // YYYY-MM-DD UTC the day counters belong to
+    std::string month;  // YYYY-MM UTC the month counters belong to
+    int dayReq = 0, dayTokens = 0;
+    int monthReq = 0, monthTokens = 0;
+};
+
 struct AppState {
     Settings settings;
     std::map<std::string, ProviderCfg> providers;
@@ -82,6 +98,15 @@ struct AppState {
     std::string usageDay;                   // YYYY-MM-DD the counters belong to
     std::mutex usageMtx;
 
+    std::vector<Provider> catalog;  // compiled registry merged with the live feed
+    std::mutex catalogMtx;
+    std::string catalogUpdated;  // feed's "updated" stamp
+    int64_t catalogFetchedAt = 0;
+    std::string catalogError;
+
+    std::map<std::string, QuotaCounter> quotaUsed;
+    std::mutex quotaMtx;
+
     std::string updateTag;  // latest release tag when newer, else empty
     std::string updateUrl;
 };
@@ -89,6 +114,9 @@ struct AppState {
 void recordStat(AppState& st, const std::string& provider, bool ok, int latencyMs, const std::string& error);
 void recordUsage(AppState& st, const UsageEvent& ev);
 void checkForUpdate(AppState& st);
+void fetchCatalog(AppState& st, bool force, std::string* errOut = nullptr);
+bool quotaBlocked(AppState& st, const std::string& id, std::string* why = nullptr);
+nlohmann::json quotaStatusJson(AppState& st);
 
 void appInit(AppState& st, const std::string& dataDir);
 void appSave(AppState& st);
