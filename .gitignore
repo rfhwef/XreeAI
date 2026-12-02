@@ -13,3 +13,7 @@ data/
 # logs / caches
 *.log
 .cache/
+
+# local agent instructions (never published)
+agents.md
+AGENTS.md
