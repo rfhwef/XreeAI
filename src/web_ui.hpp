@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef XREE_VERSION
-#define XREE_VERSION "1.5.0"
+#define XREE_VERSION "1.6.0"
 #endif
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">

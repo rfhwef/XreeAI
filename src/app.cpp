@@ -3938,7 +3938,7 @@ void handleTranscriptions(AppState& st, const HttpRequest& req, HttpResponse& re
 
 const char* kOpenApiJson = R"JSON({
   "openapi": "3.0.3",
-  "info": {"title": "XreeAI local API", "version": "1.5.0", "description": "OpenAI- and Anthropic-compatible gateway over a free-tier provider chain."},
+  "info": {"title": "XreeAI local API", "version": "1.6.0", "description": "OpenAI- and Anthropic-compatible gateway over a free-tier provider chain."},
   "servers": [{"url": "/"}],
   "paths": {
     "/v1/chat/completions": {"post": {"summary": "OpenAI chat completions (stream + non-stream, tools, vision)", "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}}, "responses": {"200": {"description": "completion"}}}},
