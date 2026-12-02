@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef XREE_VERSION
-#define XREE_VERSION "1.4.0"
+#define XREE_VERSION "1.5.0"
 #endif
 
 inline const char* LOGO_SVG = R"XREE_SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
@@ -457,6 +457,12 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
           <button data-client="cline">Cline</button>
           <button data-client="roo">Roo Code</button>
           <button data-client="pi">Pi</button>
+          <button data-client="codex">Codex CLI</button>
+          <button data-client="cursor">Cursor</button>
+          <button data-client="aider">Aider</button>
+          <button data-client="continue">Continue</button>
+          <button data-client="zed">Zed</button>
+          <button data-client="jetbrains">JetBrains</button>
         </div>
         <div class="sub" id="clientDesc" style="margin:0 0 10px"></div>
         <pre class="snippet" id="clientSnip"></pre>
@@ -481,9 +487,17 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
           <button class="btn ghost sm" id="usageRefresh">Refresh</button>
         </div>
         <div class="usg-stats" id="usageStats"></div>
+        <div class="h2" style="margin:22px 0 10px;font-size:13px">Per-provider</div>
         <div style="overflow-x:auto">
           <table class="usg-log">
-            <thead><tr><th>Time</th><th>Kind</th><th>Provider</th><th>Model</th><th>Status</th><th>Latency</th><th>Tokens</th></tr></thead>
+            <thead><tr><th>Provider</th><th>Requests</th><th>Failures</th><th>p50</th><th>p95</th><th>Avg TTFT</th></tr></thead>
+            <tbody id="usageProviders"></tbody>
+          </table>
+        </div>
+        <div class="h2" style="margin:22px 0 10px;font-size:13px">Recent requests</div>
+        <div style="overflow-x:auto">
+          <table class="usg-log">
+            <thead><tr><th>Time</th><th>Kind</th><th>Provider</th><th>Model</th><th>Status</th><th>Latency</th><th>TTFT</th><th>Tokens</th></tr></thead>
             <tbody id="usageLog"></tbody>
           </table>
         </div>
@@ -498,7 +512,8 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         <div class="h2">Fallback chain</div>
         <div class="sub">One model per line. The app tries each in order and moves to the next when a provider fails, times out or returns nothing. A bare model name is tried across every enabled provider; <code>provider:model</code> pins one provider.</div>
         <textarea id="chainBox" class="mono" rows="8" spellcheck="false" placeholder="deepseek-4.1-flash&#10;glm-5.3-flash&#10;groq:llama-3.3-70b-versatile"></textarea>
-        <div class="code-hint">example: openrouter:deepseek/deepseek-chat &nbsp;·&nbsp; groq:llama-3.3-70b-versatile &nbsp;·&nbsp; glm-5.3-flash</div>
+        <div class="chain-list" id="chainList"></div>
+        <div class="code-hint">drag to reorder &nbsp;·&nbsp; example: openrouter:deepseek/deepseek-chat &nbsp;·&nbsp; groq:llama-3.3-70b-versatile &nbsp;·&nbsp; glm-5.3-flash</div>
       </div>
       <div class="card">
         <div class="h2">Defaults</div>
@@ -524,6 +539,9 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         </label>
         <label class="toggle" style="margin-top:12px">
           <input type="checkbox" id="setCatalog"><span class="track"></span><span class="txt">Live catalog feed — pick up new providers and model fixes at startup, free</span>
+        </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setCache"><span class="track"></span><span class="txt">Response cache — reuse identical non-stream chat completions for 10 minutes</span>
         </label>
         <div class="row" style="margin-top:10px;gap:10px;align-items:center">
           <button class="btn ghost sm" id="catalogRefresh">Refresh catalog now</button>
@@ -612,6 +630,7 @@ async function loadState() {
   $('#setLogin').checked = !!st.runAtLogin;
   $('#setAutoUpdate').checked = st.autoUpdate !== false;
   $('#setCatalog').checked = st.catalogFeed !== false;
+  $('#setCache').checked = !!st.responseCache;
   renderCatalogStatus();
   renderQuotas();
   renderUpdate();
@@ -621,6 +640,7 @@ async function loadState() {
   $('#srvAuto').checked = !!st.autoStartServer;
   $('#chainBox').value = (st.chain || []).join('\n');
   renderChainPreview();
+  renderChainList();
   renderProviders();
   renderProviderSelect();
   renderSearchSelect();
@@ -1019,9 +1039,13 @@ function renderProviders() {
         '<input class="pkey" type="password" autocomplete="new-password" placeholder="' + (p.keySet ? 'key saved (' + esc(p.keyHint) + ')' : 'API key') + '">' +
         '<button class="eye">show</button>' + (p.keySet ? '<button class="clear-key">clear</button>' : '') +
       '</div>' +
+      '<div class="prow"><input class="pmore mono" spellcheck="false" placeholder="' +
+        (p.keyCount > 1 ? (p.keyCount - 1) + ' extra keys saved — paste replacements to rotate on 429' : 'extra keys — comma or newline separated, rotated on rate limit') + '"></div>' +
       '<div class="prow"><input class="pbase mono" spellcheck="false" placeholder="' + esc(p.base || 'base url — endpoint not preset') + '" value="' + esc(p.baseOverride || '') + '"></div>' +
       (hasTpl ? '<div class="prow"><input class="pextra" spellcheck="false" placeholder="Cloudflare account ID" value="' + esc(p.extra || '') + '"></div>' : '') +
       '<div class="pfoot"><button class="test">Test</button><span class="ptest"></span>' +
+        (p.keyCount > 1 ? '<span class="count">' + p.keyCount + ' keys</span>' : '') +
+        (p.cooldownMs > 0 ? '<span class="count qpaused">cooling ' + Math.ceil(p.cooldownMs / 1000) + 's</span>' : '') +
         healthLabel(p.health) +
         (p.keysUrl ? '<a class="pkeys" href="' + esc(p.keysUrl) + '" target="_blank" rel="noopener">get key</a>' : '') +
       '</div>' +
@@ -1050,6 +1074,15 @@ $('#provList').addEventListener('change', async e => {
     if (v) {
       await saveProvider(id, { key: v });
       toast('key saved · ' + id, 'ok');
+      e.target.value = '';
+      await loadState();
+    }
+  } else if (e.target.classList.contains('pmore')) {
+    const v = e.target.value.trim();
+    if (v) {
+      const keys = v.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+      await saveProvider(id, { keys });
+      toast(keys.length + ' extra keys saved · ' + id, 'ok');
       e.target.value = '';
       await loadState();
     }
@@ -1173,7 +1206,69 @@ function renderSearchSelect() {
   sel.value = S.state.settings.searchProvider || '';
 }
 
-$('#chainBox').addEventListener('input', renderChainPreview);
+function chainItems() {
+  return ($('#chainBox').value || '').split('\n').map(s => s.trim()).filter(Boolean);
+}
+
+function writeChainItems(items) {
+  $('#chainBox').value = items.join('\n');
+  renderChainPreview();
+  renderChainList();
+}
+
+let chainDragIdx = null;
+function renderChainList() {
+  const box = $('#chainList');
+  if (!box) return;
+  const items = chainItems();
+  if (!items.length) {
+    box.innerHTML = '<div class="note" style="padding:6px 0">No chain entries yet — add one model per line above.</div>';
+    return;
+  }
+  box.innerHTML = '';
+  items.forEach((it, i) => {
+    const row = document.createElement('div');
+    row.draggable = true;
+    row.dataset.idx = i;
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;margin-top:6px;background:var(--panel);cursor:grab';
+    row.innerHTML = '<span style="color:var(--dim2);font-size:11px;min-width:14px">' + (i + 1) + '</span>' +
+      '<code style="flex:1;font-size:12px;overflow:hidden;text-overflow:ellipsis">' + esc(it) + '</code>' +
+      '<button class="btn ghost sm" data-up="' + i + '" title="Move up">&#8593;</button>' +
+      '<button class="btn ghost sm" data-down="' + i + '" title="Move down">&#8595;</button>' +
+      '<button class="btn ghost sm" data-del="' + i + '" title="Remove">&#215;</button>';
+    row.addEventListener('dragstart', () => { chainDragIdx = i; row.style.opacity = '.4'; });
+    row.addEventListener('dragend', () => { row.style.opacity = '1'; });
+    row.addEventListener('dragover', e => e.preventDefault());
+    row.addEventListener('drop', e => {
+      e.preventDefault();
+      if (chainDragIdx === null || chainDragIdx === i) return;
+      const arr = chainItems();
+      const moved = arr.splice(chainDragIdx, 1)[0];
+      arr.splice(i, 0, moved);
+      chainDragIdx = null;
+      writeChainItems(arr);
+    });
+    box.appendChild(row);
+  });
+}
+
+$('#chainList').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const arr = chainItems();
+  if (b.dataset.up !== undefined) {
+    const i = +b.dataset.up;
+    if (i > 0) { const t = arr[i - 1]; arr[i - 1] = arr[i]; arr[i] = t; writeChainItems(arr); }
+  } else if (b.dataset.down !== undefined) {
+    const i = +b.dataset.down;
+    if (i < arr.length - 1) { const t = arr[i + 1]; arr[i + 1] = arr[i]; arr[i] = t; writeChainItems(arr); }
+  } else if (b.dataset.del !== undefined) {
+    arr.splice(+b.dataset.del, 1);
+    writeChainItems(arr);
+  }
+});
+
+$('#chainBox').addEventListener('input', () => { renderChainPreview(); renderChainList(); });
 
 function renderCatalogStatus() {
   const c = (S.state && S.state.catalog) || {};
@@ -1217,7 +1312,9 @@ function renderQuotas() {
       cell('dailyReq', q.dailyReq) + cell('dailyTokens', q.dailyTokens) +
       cell('monthlyReq', q.monthlyReq) + cell('monthlyTokens', q.monthlyTokens) +
       '<span class="qused' + (u.blocked ? ' qpaused' : '') + '">' +
-        (u.dayReq || 0) + ' / ' + (u.monthReq || 0) + (u.blocked ? ' · paused' : '') +
+        (u.dayReq || 0) + '/' + (q.dailyReq || '&#8734;') + ' req · ' +
+        (u.dayTokens || 0) + '/' + (q.dailyTokens || '&#8734;') + ' tok' +
+        (u.blocked ? ' · paused' : '') +
       '</span></div>';
   }
   $('#quotaList').innerHTML = '<div class="quota-wrap">' + html + '</div>';
@@ -1257,7 +1354,8 @@ $('#saveSettings').addEventListener('click', async () => {
     visionFallback: $('#setVision').checked,
     runAtLogin: $('#setLogin').checked,
     autoUpdate: $('#setAutoUpdate').checked,
-    catalogFeed: $('#setCatalog').checked
+    catalogFeed: $('#setCatalog').checked,
+    responseCache: $('#setCache').checked
   };
   const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
@@ -1470,6 +1568,64 @@ const CLIENT_DEFS = {
     file: 'pi-env.txt', lang: 'text',
     desc: 'Environment for any OpenAI-compatible CLI or agent (Pi, aider, llm, scripts). Set these before launching the tool.',
     body: (base, token) => 'OPENAI_BASE_URL=' + base + '/v1\nOPENAI_API_KEY=' + token + '\n'
+  },
+  codex: {
+    file: 'config.toml', lang: 'toml',
+    desc: 'Save as ~/.codex/config.toml. The wire API is the chat-completions endpoint; export XREEAI_API_KEY with the token before launching. Add XREEAI_BASE_URL to your shell if you move the port.',
+    body: (base, token) => [
+      'model = "auto"',
+      'model_provider = "xreeai"',
+      '',
+      '[model_providers.xreeai]',
+      'name = "XreeAI"',
+      'base_url = "' + base + '/v1"',
+      'env_key = "XREEAI_API_KEY"',
+      'wire_api = "chat"',
+      '',
+      '# export XREEAI_API_KEY=' + token
+    ].join('\n')
+  },
+  cursor: {
+    file: 'cursor-openai.txt', lang: 'text',
+    desc: 'Cursor Settings → Models → OpenAI API key, then enable the custom base URL override (Cursor → Settings → Network or the model settings panel depending on version).',
+    body: (base, token) => 'OpenAI API key:  ' + token + '\nOverride base URL: ' + base + '/v1\nModel:            auto\n'
+  },
+  aider: {
+    file: 'aider.conf.yml', lang: 'yaml',
+    desc: 'Save as ~/.aider.conf.yml (global) or .aider.conf.yml in the project root. Then run aider normally.',
+    body: (base, token) => ['openai-api-base: ' + base + '/v1', 'openai-api-key: ' + token, 'model: openai/auto'].join('\n') + '\n'
+  },
+  continue: {
+    file: 'continue-config.yaml', lang: 'yaml',
+    desc: 'Save as ~/.continue/config.yaml (Continue extension). Then pick "XreeAI auto" in the model dropdown.',
+    body: (base, token) => [
+      'name: xreeai',
+      'version: 0.0.1',
+      'schema: v1',
+      'models:',
+      '  - name: XreeAI auto',
+      '    provider: openai',
+      '    model: auto',
+      '    apiBase: ' + base + '/v1',
+      '    apiKey: ' + token
+    ].join('\n') + '\n'
+  },
+  zed: {
+    file: 'zed-settings.json', lang: 'json',
+    desc: 'Merge into Zed settings.json (cmd-, → Open Settings). Set the OpenAI API key through Zed\'s assistant settings; the language_models block points Zed at XreeAI.',
+    body: (base, token) => JSON.stringify({
+      language_models: {
+        openai: {
+          api_url: base + '/v1',
+          available_models: [{ name: 'auto', display_name: 'XreeAI auto', max_tokens: 8192 }]
+        }
+      }
+    }, null, 2)
+  },
+  jetbrains: {
+    file: 'jetbrains-ai.txt', lang: 'text',
+    desc: 'JetBrains AI Assistant / Junie: Settings → Tools → AI Assistant → Models → OpenAI-compatible, then paste these fields. Newer builds accept a custom base URL under "Third-party providers".',
+    body: (base, token) => 'Provider:   OpenAI-compatible\nBase URL:   ' + base + '/v1\nAPI key:    ' + token + '\nModel:      auto\n'
   }
 };
 
@@ -1529,14 +1685,42 @@ async function renderUsage() {
   try { j = await (await fetch('/api/usage')).json(); } catch (e) { return; }
   const t = j.totals || {};
   const todayCount = Object.values(j.today || {}).reduce((a, b) => a + b, 0);
+  const ms = v => v ? Math.round(v) + ' ms' : '—';
   const stats = [
     ['Requests', t.requests || 0],
     ['Failures', t.failures || 0],
-    ['Avg latency', t.avgMs ? Math.round(t.avgMs) + ' ms' : '—'],
+    ['p50 latency', ms(t.p50Ms)],
+    ['p95 latency', ms(t.p95Ms)],
+    ['Avg TTFT', ms(t.avgTtftMs)],
     ['Today', todayCount]
   ];
   $('#usageStats').innerHTML = stats.map(([l, n]) =>
     '<div class="usg-stat"><div class="n">' + esc(String(n)) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
+
+  const byProv = {};
+  for (const e of (j.events || [])) {
+    const k = e.provider || '—';
+    const b = byProv[k] || (byProv[k] = { n: 0, f: 0, lats: [], ttfts: [] });
+    b.n++;
+    if (!(e.status >= 200 && e.status < 300)) b.f++;
+    if (e.latencyMs > 0) b.lats.push(e.latencyMs);
+    if (e.ttftMs > 0) b.ttfts.push(e.ttftMs);
+  }
+  const pct = (arr, p) => {
+    if (!arr.length) return 0;
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[Math.floor(p * (s.length - 1))];
+  };
+  const provRows = Object.keys(byProv).sort((a, b) => byProv[b].n - byProv[a].n).map(k => {
+    const b = byProv[k];
+    const avgT = b.ttfts.length ? Math.round(b.ttfts.reduce((x, y) => x + y, 0) / b.ttfts.length) : 0;
+    return '<tr><td>' + esc(k) + '</td><td>' + b.n + '</td>' +
+      '<td class="' + (b.f ? 'bad' : 'ok') + '">' + b.f + '</td>' +
+      '<td>' + ms(pct(b.lats, 0.50)) + '</td><td>' + ms(pct(b.lats, 0.95)) + '</td><td>' + ms(avgT) + '</td></tr>';
+  });
+  $('#usageProviders').innerHTML = provRows.length ? provRows.join('') :
+    '<tr><td colspan="6" style="color:var(--dim2);padding:14px">No requests yet.</td></tr>';
+
   const rows = (j.events || []).map(e => {
     const ok = e.status >= 200 && e.status < 300;
     let time = '—';
@@ -1548,10 +1732,11 @@ async function renderUsage() {
       '<td><code>' + esc(e.model || '—') + '</code></td>' +
       '<td class="' + (ok ? 'ok' : 'bad') + '">' + (e.status || (ok ? 200 : '—')) + '</td>' +
       '<td>' + (e.latencyMs ? e.latencyMs + ' ms' : '—') + '</td>' +
+      '<td>' + (e.ttftMs ? e.ttftMs + ' ms' : '—') + '</td>' +
       '<td>' + ((e.inTok || e.outTok) ? (e.inTok || 0) + ' / ' + (e.outTok || 0) : '—') + '</td>' +
       '</tr>';
   });
-  $('#usageLog').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="7" style="color:var(--dim2);padding:14px">No requests yet.</td></tr>';
+  $('#usageLog').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="8" style="color:var(--dim2);padding:14px">No requests yet.</td></tr>';
 }
 $('#usageRefresh').addEventListener('click', renderUsage);
 $('#updateDismiss').addEventListener('click', () => $('#updateBar').classList.add('hidden'));

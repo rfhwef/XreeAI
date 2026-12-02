@@ -99,13 +99,13 @@
         </tr>
         <tr>
           <td>Routing</td>
-          <td class="val">Ordered chain with health scoring (success rate, latency, consecutive failures). Mid-stream failure splices the next candidate into the same response. Tray quick-route pinning.</td>
+          <td class="val">Ordered chain with health scoring (success rate, latency, consecutive failures). Mid-stream failure splices the next candidate into the same response. Tray quick-route pinning. Multiple keys per provider with round-robin rotation, plus <code>429</code>/<code>Retry-After</code> auto-cooldown.</td>
           <td class="val">Six strategies, per-model speed/capability/reliability scores, cooldowns, key rotation across keys of the same provider. <code>fusion</code> model fans out to a panel and judges the drafts.</td>
           <td class="win-f">FreeLLMAPI</td>
         </tr>
         <tr>
           <td>Free-tier limits</td>
-          <td class="val">Manual daily/monthly request and token caps per provider. At the cap the provider hard-pauses and the chain skips it until the UTC period rolls.</td>
+          <td class="val">Manual daily/monthly request and token caps per provider, with headroom shown against today's usage. At the cap the provider hard-pauses and the chain skips it until the UTC period rolls. Multiple keys per provider rotate so a per-key limit doesn't drop the provider; <code>429</code>/<code>Retry-After</code> puts it on a bounded auto-cooldown.</td>
           <td class="val">Learns providers' RPM/RPD/TPM/TPD ceilings per key and routes to stay under them, with per-key usage tracking.</td>
           <td class="win-f">FreeLLMAPI</td>
         </tr>
@@ -117,31 +117,31 @@
         </tr>
         <tr>
           <td>API surface</td>
-          <td class="val">OpenAI chat completions, Anthropic messages, embeddings, images, speech, models, health. Streaming both dialects.</td>
-          <td class="val">The above plus <code>/v1/responses</code>, <code>/v1/completions</code>, video generation, audio transcription, native Gemini <code>/v1beta</code>, Ollama emulation, an MCP server, and interactive OpenAPI docs.</td>
+          <td class="val">OpenAI chat completions, legacy completions, Responses API, Anthropic messages, embeddings, images, speech, Groq Whisper transcription, an OpenAPI 3.0.3 spec at <code>/v1/openapi.json</code> and browsable docs at <code>/v1/docs</code>, models, health. Streaming both dialects.</td>
+          <td class="val">The above plus video generation, native Gemini <code>/v1beta</code>, Ollama emulation, an MCP server, and <code>fusion</code>. Interactive OpenAPI docs.</td>
           <td class="win-f">FreeLLMAPI</td>
         </tr>
         <tr>
           <td>Client setup</td>
-          <td class="val">Generates ready config for Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code and Pi from the Server tab, with your port and token filled in. Copy or download.</td>
-          <td class="val">Documented compatibility with a wider agent list (Codex CLI, Gemini CLI, Cursor, Aider and more). Setup is config you write from the docs.</td>
-          <td class="win-x">XreeAI <span class="tag">(fewer tools, zero typing)</span></td>
+          <td class="val">Generates ready config for Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code, Pi, Codex CLI, Cursor, Aider, Continue, Zed and JetBrains from the Server tab, with your port and token filled in. Copy or download.</td>
+          <td class="val">Documented compatibility with a wider agent list (Gemini CLI and more). Setup is config you write from the docs.</td>
+          <td class="win-x">XreeAI <span class="tag">(zero typing)</span></td>
         </tr>
         <tr>
           <td>Windows integration</td>
-          <td class="val">Tray quick-route menu, API server toggle, global <code>Ctrl+Alt+X</code>, <code>--headless</code>, <code>--port</code>, <code>--data</code>, <code>--portable</code>, per-data-dir single instance.</td>
+          <td class="val">Tray quick-route menu, API server toggle, global <code>Ctrl+Alt+X</code>, <code>--headless</code>, <code>--port</code>, <code>--data</code>, <code>--portable</code>, per-data-dir single instance, and a Windows service install (<code>--install-service</code> / <code>--uninstall-service</code>).</td>
           <td class="val">Menu-bar/tray desktop app with a stats popover, signed Store build, self-updating installer, portable zip. Cross-platform.</td>
           <td class="win-x">XreeAI <span class="tag">(Windows depth)</span></td>
         </tr>
         <tr>
           <td>UI</td>
-          <td class="val">Embedded 75 KB single-page UI, five tabs, served from the exe.</td>
+          <td class="val">Embedded 75 KB single-page UI, five tabs, served from the exe. Usage shows per-provider p50/p95 latency and time-to-first-token; chain is drag-reorderable.</td>
           <td class="val">React dashboard: playground, chain manager, p50/p95/TTFT analytics over 24h–90d, 60 languages, login-gated, dark/light.</td>
           <td class="win-f">FreeLLMAPI</td>
         </tr>
         <tr>
           <td>Ops</td>
-          <td class="val">One JSON config plus quota and catalog caches. Nothing to supervise; close the window to stop.</td>
+          <td class="val">One JSON config (auto-copied to <code>config.json.bak</code> before each write) plus quota and catalog caches. Opt-in 10-minute response cache. Runs as a Windows service or headless; close the window to stop.</td>
           <td class="val">SQLite DB, cache, encrypted backups, key health checks, bulk import/export, declarative startup config, PM2/systemd/Docker Compose.</td>
           <td class="win-f">FreeLLMAPI</td>
         </tr>
@@ -169,7 +169,7 @@
         <li>You are on Windows and want a single exe, not a Node tree, Docker image or store app.</li>
         <li>Startup and memory matter — 3.79 MB on disk, 15.4 MB idle, 226 ms to a live UI, all measured and published.</li>
         <li>You want new free providers and model fixes the day they land, without a subscription. The catalog feed is free and immediate.</li>
-        <li>You want the tray menu, a global hotkey, headless mode and a portable data dir out of the box.</li>
+        <li>You want the tray menu, a global hotkey, headless mode, a Windows service install and a portable data dir out of the box.</li>
         <li>You want to read the whole thing — one C++ codebase, no framework layers.</li>
       </ul>
     </div>
@@ -178,7 +178,7 @@
       <ul>
         <li>You are not on Windows, or you want the same router on a laptop, a server and a phone.</li>
         <li>You want the widest model reach — 1,313 endpoints, 736 model families, per-key quota learning.</li>
-        <li>You need surfaces XreeAI does not speak: <code>/v1/responses</code>, video, transcription, Gemini native, Ollama emulation, MCP, <code>fusion</code>.</li>
+        <li>You need surfaces XreeAI does not speak: video generation, Gemini native, Ollama emulation, MCP, <code>fusion</code>.</li>
         <li>You want a real analytics dashboard, compression pipeline and sticky sessions.</li>
         <li>You want a project with 61k stars, many contributors and six languages of documentation.</li>
       </ul>

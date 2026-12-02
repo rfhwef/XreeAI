@@ -45,22 +45,27 @@ scoop install xreeai
 
 - **94 providers** — free tiers, trials and relays. 82 chat/LLM, 7 web-search, TTS, vector and special providers.
 - **Live catalog feed** — at startup the app pulls [`catalog.json`](catalog.json) from this repo and merges it over the compiled registry, so new providers and model fixes land without a rebuild. Entries are validated at the boundary (id shape, kind, API dialect, HTTPS base) and a bad feed changes nothing. Cached to `data/catalog.json`; toggle in Settings, refresh from **Settings → Live catalog feed**. Override the URL with `XREE_CATALOG_URL`.
-- **Per-provider quota caps** — set daily/monthly request and token caps per provider in **Settings → Provider quotas**. At the cap the provider pauses itself, the chain skips it, and it resumes when the UTC period rolls over. Counters persist in `data/quota.json`.
+- **Per-provider quota caps** — set daily/monthly request and token caps per provider in **Settings → Provider quotas**. At the cap the provider pauses itself, the chain skips it, and it resumes when the UTC period rolls over. Counters persist in `data/quota.json`. The quotas table shows today's requests/tokens against each cap so you can see headroom at a glance.
+- **Multiple keys per provider** — paste extra keys for the same provider (one per line) in **Manage**. Each request round-robins across the keys, and a key that answers `401`/`403`/`429` is skipped for a fresh one before the provider is dropped, so a per-key free-tier limit doesn't take the provider out of rotation.
+- **429 / Retry-After auto-cooldown** — a provider that answers `429` (or `503` with a `Retry-After`) is put on cooldown for the advertised window, clamped to 5–900 s (`429` with no header defaults to 60 s). Cooling providers sort to the back of the chain and are skipped unless every candidate is cooling. Cooldown is only applied when *all* of a provider's key attempts fail. The remaining time shows next to the provider in **Manage**.
 - **Chain fallback** — a bare model name is tried across every enabled provider; `provider:model` pins one. Failover happens until the first token is committed, and mid-stream failures splice the next candidate into the same response.
+- **Opt-in response cache** — toggle **Response cache** in Settings to reuse identical non-stream chat completions for 10 minutes. Hits are tagged `X-Xree-Cache: hit`; the cache is bounded (100 entries, expired entries evicted first) and cleared the moment you switch the toggle off.
 - **Health-aware routing** — providers are ordered by recent success rate, latency and consecutive failures, so a flaky provider drops back automatically without you touching the chain.
 - **Tool calling + vision passthrough** — OpenAI `tools`/`tool_choice` and multimodal (image) content are forwarded intact to the provider, in both streaming and non-streaming mode. Image-bearing requests are fronted with vision-capable models; toggle **Vision fallback** in Settings to turn that routing off.
 - **Anthropic ⇄ OpenAI translation** — `/v1/messages` accepts Anthropic tools, `tool_use`/`tool_result` blocks and image blocks, translating them to the OpenAI shape on the way out and back on the way in (including a streaming event adapter).
 - **Capability-aware endpoints** — `/v1/embeddings` fronts known embedding models when the model is `auto`.
-- **Usage dashboard** — per-request log with provider, model, status, latency and tokens, plus today's counts (`GET /api/usage`).
+- **Usage dashboard** — per-request log with provider, model, status, latency, **time-to-first-token** and tokens. Six summary cards (requests, failures, p50 latency, p95 latency, average TTFT, today), a per-provider analytics table (requests / failures / p50 / p95 / avg TTFT), and today's counts (`GET /api/usage`).
 - **Five-tab UI** — Chat, Manage (API keys), Server, Usage, Settings.
 - **Manage filters** — search, *No credit card*, *Already added*, *Enabled*, multi-select.
-- **Local API server** — drop-in OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) endpoints with streaming and optional bearer auth, so any OpenAI/Anthropic SDK or tool can use your free providers.
+- **Local API server** — drop-in OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) endpoints with streaming and optional bearer auth, so any OpenAI/Anthropic SDK or tool can use your free providers. Also serves `/v1/audio/transcriptions` (Groq Whisper) and a machine-readable `GET /v1/openapi.json` with a browsable `GET /v1/docs`.
 - **Web grounding** — optional Brave / Tavily / Exa / Firecrawl / Linkup / Parallel / SerpAPI search injected into prompts with citations.
 - **Text-to-speech** — speak replies via Speechify, keyless Google TTS fallback.
 - **Keys encrypted at rest** — saved keys are sealed with Windows DPAPI for the current user, stored as `enc:` blobs in the config.
 - **Tray + start with Windows** — a system-tray icon opens the UI or quits; right-click gives quick routing (pin a provider from the tray, or back to Auto) and an API server toggle. `Ctrl+Alt+X` opens the UI from anywhere. Optional run-at-login and a single-instance guard per data directory (a second launch raises the first window instead of starting another server).
-- **Headless + portable** — `--headless` runs the API server with no tray and no browser (ideal for a service); `--data <dir>`, `--portable` or `XREE_DATA` keep config, keys and logs wherever you point them; `--port <n>` sets the UI port.
-- **One-click client setup** — **Server → One-click client setup** generates ready-to-paste config for **Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code and Pi**, pointed at your local server with your token. Copy or download each file.
+- **Headless + portable + service** — `--headless` runs the API server with no tray and no browser (ideal for a service); `--data <dir>`, `--portable` or `XREE_DATA` keep config, keys and logs wherever you point them; `--port <n>` sets the UI port. `--install-service` / `--uninstall-service` register or remove a Windows service named **XreeAI** that runs `--service --headless --no-browser` at boot (admin required to install).
+- **Self-backing-up config** — before every write to `data/config.json`, the previous file is copied to `data/config.json.bak`, so a bad edit or a crash mid-write never costs you the last good config.
+- **Drag-reorder chain** — in **Settings**, the fallback chain renders as draggable rows with ↑ / ↓ / × controls; drag or nudge to reorder, click × to drop an entry. The text box and the list stay in sync.
+- **One-click client setup** — **Server → One-click client setup** generates ready-to-paste config for **Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code, Pi, Codex CLI, Cursor, Aider, Continue, Zed and JetBrains**, pointed at your local server with your token. Copy or download each file.
 - **Silent self-update** — on startup the app hashes its own exe, pulls the latest release's SHA256 from GitHub, and if a newer build is out it downloads, verifies and swaps the exe in place. `data/` (keys, usage) is never touched. Toggle it in Settings; when it can't write the exe (e.g. read-only install dir) a banner links to the release instead.
 - **Hardened HTTP edge** — 32 KB header cap with `431`, 64 MB body cap, and a concurrency gate that sheds load above 128 in-flight connections.
 - **Self-contained** — statically linked, no runtime to install. Config is a single JSON file next to the exe.
@@ -130,6 +135,9 @@ Flags:
 | `--data <dir>` / `-d` | Data directory (default `data/` next to the exe) |
 | `--portable` | Force `data/` next to the exe even if `XREE_DATA` is set |
 | `--dump-catalog` | Print the compiled provider registry as feed JSON (schema 1) and exit |
+| `--service` | Run as a Windows service (used by the SCM; implies `--headless --no-browser`) |
+| `--install-service` | Register the **XreeAI** Windows service (auto-start) for this exe, then exit (admin) |
+| `--uninstall-service` | Stop and remove the **XreeAI** Windows service, then exit (admin) |
 | `--version` / `-v` | Print the version and exit |
 
 Environment: `XREE_DATA` (data dir), `XREE_NO_BROWSER`, `XREE_CATALOG_URL` (override the feed URL).
@@ -163,17 +171,22 @@ In the **Server** tab, set host/port (default `127.0.0.1:8789`), optionally a be
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI chat (stream + non-stream) |
+| `POST /v1/completions` | OpenAI legacy text completions (`prompt` in/out) |
+| `POST /v1/responses` | OpenAI Responses API (stream + non-stream — full SSE event sequence) |
 | `POST /v1/messages` | Anthropic messages (stream + non-stream) |
 | `POST /v1/messages/count_tokens` | token estimate |
 | `POST /v1/embeddings` | embeddings — forwarded to chain providers, `provider:model` pins one |
 | `POST /v1/images/generations` | image generation — keyless via Pollinations, or pin a provider with `model` |
 | `POST /v1/audio/speech` | text-to-speech — Speechify when a key is saved, else keyless Google TTS |
+| `POST /v1/audio/transcriptions` | speech-to-text — forwarded to Groq Whisper (`whisper-large-v3-turbo`) with your Groq key; needs a saved Groq key |
 | `GET /v1/models` | chain entries + cached provider models |
+| `GET /v1/openapi.json` | OpenAPI 3.0.3 spec for this API (unauthenticated) |
+| `GET /v1/docs` | browsable endpoint reference (unauthenticated) |
 | `GET /health` | liveness |
 
 Set `model` to `auto` / `chain` to use your Settings chain, or `provider:model` to pin a provider.
 
-Requests that carry `tools`, `tool_choice` or image content are passed through to the provider unmodified (aggregation extras like web search are skipped), so OpenAI-style function calling and vision work end to end. The `/v1/messages` endpoint accepts Anthropic tools and image blocks and translates both directions.
+Requests that carry `tools`, `tool_choice` or image content are passed through to the provider unmodified (aggregation extras like web search are skipped), so OpenAI-style function calling and vision work end to end. The `/v1/messages` endpoint accepts Anthropic tools and image blocks and translates both directions. `/v1/completions` and `/v1/responses` resolve the same chain/pin routing as `/v1/chat/completions`.
 
 ```sh
 # OpenAI-compatible
@@ -207,6 +220,12 @@ Auth accepts `Authorization: Bearer …`, `x-api-key: …`, or `api-key: …`. L
 | Cline | VS Code settings `cline.*` (OpenAI compatible) |
 | Roo Code | VS Code settings `roo-cline.*` (OpenAI compatible) |
 | Pi | `OPENAI_BASE_URL` / `OPENAI_API_KEY` env |
+| Codex CLI | `~/.codex/config.toml` → `[model_providers.xreeai]` (base_url, `env_key=XREEAI_API_KEY`, `wire_api="chat"`), model `auto` |
+| Cursor | text fields for OpenAI API key, override base URL, model `auto` |
+| Aider | `~/.aider.conf.yml` → `openai-api-base`, `openai-api-key`, model `openai/auto` |
+| Continue | `~/.continue/config.yaml` → provider `openai` with `apiBase` / `apiKey` |
+| Zed | `settings.json` → `language_models.openai` (`api_url`, `available_models`) |
+| JetBrains | text fields for provider, base URL, API key, model `auto` |
 
 ---
 

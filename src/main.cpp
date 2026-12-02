@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <thread>
 
+int runApp(bool headless, bool openBrowser, int uiPort, const std::string& dataDir);
+
 namespace {
 
 std::atomic<bool> g_quit{false};
@@ -263,6 +265,112 @@ std::string instanceKey(const std::string& dataDir) {
     return buf;
 }
 
+// ---- Windows service ----
+
+SERVICE_STATUS_HANDLE g_svcStatus = nullptr;
+SERVICE_STATUS g_svcState{};
+
+void svcReport(DWORD state, DWORD win32Exit = NO_ERROR, DWORD waitHint = 0) {
+    if (!g_svcStatus) return;
+    static DWORD check = 1;
+    g_svcState.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svcState.dwCurrentState = state;
+    g_svcState.dwWin32ExitCode = win32Exit;
+    g_svcState.dwWaitHint = waitHint;
+    g_svcState.dwControlsAccepted =
+        (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    if (state == SERVICE_RUNNING || state == SERVICE_STOPPED)
+        g_svcState.dwCheckPoint = 0;
+    else
+        g_svcState.dwCheckPoint = check++;
+    SetServiceStatus(g_svcStatus, &g_svcState);
+}
+
+DWORD WINAPI svcCtrl(DWORD ctrl, DWORD, LPVOID, LPVOID) {
+    if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
+        svcReport(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+        g_quit = true;
+    }
+    return NO_ERROR;
+}
+
+void WINAPI svcMain(DWORD, LPWSTR*) {
+    g_svcStatus = RegisterServiceCtrlHandlerExW(L"XreeAI", svcCtrl, nullptr);
+    if (!g_svcStatus) return;
+    svcReport(SERVICE_START_PENDING, NO_ERROR, 10000);
+    svcReport(SERVICE_RUNNING);
+    int rc = runApp(true, false, 8788, pathJoin(exeDir(), "data"));
+    svcReport(SERVICE_STOPPED, rc == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR);
+}
+
+int installService() {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
+        std::printf("cannot resolve exe path (error %lu)\n", GetLastError());
+        return 1;
+    }
+    std::wstring bin = std::wstring(L"\"") + exe + L"\" --service --headless --no-browser";
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        DWORD e = GetLastError();
+        std::printf("cannot open service manager (error %lu)%s\n", e,
+                    e == ERROR_ACCESS_DENIED ? " — run this from an elevated terminal" : "");
+        return 1;
+    }
+    SC_HANDLE svc = CreateServiceW(scm, L"XreeAI", L"XreeAI gateway", SERVICE_ALL_ACCESS,
+                                   SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                   bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    DWORD err = GetLastError();
+    CloseServiceHandle(scm);
+    if (!svc) {
+        if (err == ERROR_SERVICE_EXISTS) {
+            std::printf("XreeAI service is already installed\n");
+            return 2;
+        }
+        std::printf("CreateService failed (error %lu)\n", err);
+        return 1;
+    }
+    CloseServiceHandle(svc);
+    std::printf("XreeAI service installed — starts automatically at boot.\n");
+    std::printf("  data: %s\n", pathJoin(exeDir(), "data").c_str());
+    std::printf("  control it with: sc start XreeAI / sc stop XreeAI\n");
+    return 0;
+}
+
+int uninstallService() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        DWORD e = GetLastError();
+        std::printf("cannot open service manager (error %lu)%s\n", e,
+                    e == ERROR_ACCESS_DENIED ? " — run this from an elevated terminal" : "");
+        return 1;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, L"XreeAI", SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        DWORD e = GetLastError();
+        CloseServiceHandle(scm);
+        if (e == ERROR_SERVICE_DOES_NOT_EXIST) {
+            std::printf("XreeAI service is not installed\n");
+            return 2;
+        }
+        std::printf("OpenService failed (error %lu)\n", e);
+        return 1;
+    }
+    SERVICE_STATUS ss{};
+    if (ControlService(svc, SERVICE_CONTROL_STOP, &ss))
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    bool ok = DeleteService(svc) != 0;
+    DWORD e = GetLastError();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (!ok) {
+        std::printf("DeleteService failed (error %lu)\n", e);
+        return 1;
+    }
+    std::printf("XreeAI service removed\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -273,6 +381,7 @@ int main(int argc, char** argv) {
 
     bool headless = false;
     bool openBrowser = true;
+    bool asService = false;
     int uiPort = 8788;
     std::string dataDir = pathJoin(exeDir(), "data");
     if (const char* env = std::getenv("XREE_DATA"))
@@ -281,6 +390,13 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--headless") headless = true;
         else if (a == "--no-browser") openBrowser = false;
+        else if (a == "--service") {
+            asService = true;
+            headless = true;
+            openBrowser = false;
+        }
+        else if (a == "--install-service") return installService();
+        else if (a == "--uninstall-service") return uninstallService();
         else if (a == "--portable") dataDir = pathJoin(exeDir(), "data");
         else if ((a == "--data" || a == "-d") && i + 1 < argc) dataDir = argv[++i];
         else if (a == "--port" && i + 1 < argc) {
@@ -313,6 +429,19 @@ int main(int argc, char** argv) {
     }
     if (GetEnvironmentVariableW(L"XREE_NO_BROWSER", nullptr, 0) != 0) openBrowser = false;
 
+    if (asService) {
+        SERVICE_TABLE_ENTRYW table[] = {{(LPWSTR)L"XreeAI", svcMain}, {nullptr, nullptr}};
+        if (!StartServiceCtrlDispatcherW(table)) {
+            std::printf("XreeAI: StartServiceCtrlDispatcher failed (%lu) — --service runs under the SCM only\n",
+                        GetLastError());
+            return 1;
+        }
+        return 0;
+    }
+    return runApp(headless, openBrowser, uiPort, dataDir);
+}
+
+int runApp(bool headless, bool openBrowser, int uiPort, const std::string& dataDir) {
     std::string key = instanceKey(dataDir);
     std::wstring mutexName = widen("XreeAI.SingleInstance." + key);
     std::wstring eventName = widen("XreeAI.Show." + key);

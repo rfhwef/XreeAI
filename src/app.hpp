@@ -10,7 +10,8 @@
 #include <atomic>
 
 struct ProviderCfg {
-    std::string key;
+    std::string key;               // primary key
+    std::vector<std::string> keys; // additional keys, rotated per attempt
     std::string base;   // override, empty = registry default
     std::string extra;  // e.g. cloudflare account id
     bool enabled = false;
@@ -42,6 +43,7 @@ struct Settings {
     bool runAtLogin = false;
     bool autoUpdate = true;      // replace the exe with a newer release at startup
     bool catalogFeed = true;     // pull the live provider/model catalog feed
+    bool responseCache = false;  // reuse identical non-stream chat completions for 10 min
     std::map<std::string, QuotaCfg> quotas;  // per-provider caps, empty = unlimited
 };
 
@@ -67,6 +69,7 @@ struct UsageEvent {
     std::string error;
     int status = 0;
     int latencyMs = 0;
+    int ttftMs = 0;    // time to first token, non-stream completions use 0
     int inTokens = 0;
     int outTokens = 0;
 };
@@ -91,7 +94,15 @@ struct AppState {
     std::mutex cacheMtx;
 
     std::map<std::string, ProviderStat> stats;
+    std::map<std::string, int64_t> cooldownUntil;  // provider -> epoch ms; guarded by statMtx
+    std::map<std::string, size_t> keyCursor;       // provider -> next key slot; guarded by statMtx
     std::mutex statMtx;
+
+    struct CacheEntry {
+        int64_t expires = 0;
+        std::string body;
+    };
+    std::map<size_t, CacheEntry> respCache;  // guarded by cacheMtx
 
     std::deque<UsageEvent> usage;  // most recent first
     std::map<std::string, int> usageToday;  // provider -> requests today
@@ -117,6 +128,7 @@ void checkForUpdate(AppState& st);
 void fetchCatalog(AppState& st, bool force, std::string* errOut = nullptr);
 bool quotaBlocked(AppState& st, const std::string& id, std::string* why = nullptr);
 nlohmann::json quotaStatusJson(AppState& st);
+int cooldownMs(AppState& st, const std::string& id);
 
 void appInit(AppState& st, const std::string& dataDir);
 void appSave(AppState& st);
