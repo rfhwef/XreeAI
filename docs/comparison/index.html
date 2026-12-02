@@ -87,7 +87,7 @@
         </tr>
         <tr>
           <td>Providers</td>
-          <td class="val">94 compiled providers: 82 chat, 7 search, TTS, vector, 3 special. Plus any custom OpenAI-compatible endpoint.</td>
+          <td class="val">111 compiled providers: 89 chat, 10 search, 4 speech, 3 vector, 2 embeddings-only, 3 special. Plus any custom OpenAI-compatible endpoint.</td>
           <td class="val">87 providers, 736 model families, 1,313 endpoints. Custom OpenAI-compatible chat, embedding, image and audio endpoints.</td>
           <td class="win-f">FreeLLMAPI</td>
         </tr>
@@ -188,7 +188,7 @@
   <h2>What the numbers mean</h2>
   <div class="panel">
     <p>XreeAI's footprint figures come from <a href="../bench/">the benchmark</a>: median of five cold starts to the first <code>200</code> on <code>/api/state</code>, private working set from <code>tasklist</code>, 200 serial loopback requests. The script is in the repo and the raw runs are published. FreeLLMAPI's ~40 MB RSS is its own README figure; no exe size or cold-start number is published to compare against.</p>
-    <p>Provider counts are not endpoint counts. XreeAI counts 94 providers because that is what its registry holds; FreeLLMAPI counts 87 providers and 1,313 model endpoints. Neither number is a quality score.</p>
+    <p>Provider counts are not endpoint counts. XreeAI counts 111 providers because that is what its registry holds; FreeLLMAPI counts 87 providers and 1,313 model endpoints. Neither number is a quality score.</p>
     <p class="note">Corrections: this page is in the repo — open an issue with the specific claim and a source. Facts quoted from the FreeLLMAPI repository as of 2026-12-02: <a href="https://github.com/tashfeenahmed/freellmapi">github.com/tashfeenahmed/freellmapi</a>.</p>
   </div>
 

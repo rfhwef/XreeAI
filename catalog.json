@@ -904,6 +904,83 @@
     },
     {
       "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.minimax.io/v1",
+      "id": "minimax",
+      "keyless": false,
+      "keysUrl": "https://platform.minimax.io",
+      "kind": "chat",
+      "name": "MiniMax",
+      "note": "M2 models · trial credits · OpenAI-compatible"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.hunyuan.cloud.tencent.com/v1",
+      "id": "hunyuan",
+      "keyless": false,
+      "keysUrl": "https://console.cloud.tencent.com/hunyuan",
+      "kind": "chat",
+      "name": "Tencent Hunyuan",
+      "note": "hunyuan-lite free · China region"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://ark.cn-beijing.volces.com/api/v3",
+      "id": "ark",
+      "keyless": false,
+      "keysUrl": "https://console.volcengine.com/ark",
+      "kind": "chat",
+      "name": "Volcengine Ark",
+      "note": "Doubao models · free token grant · China region"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://qianfan.baidubce.com/v2",
+      "id": "qianfan",
+      "keyless": false,
+      "keysUrl": "https://console.bce.baidu.com/qianfan",
+      "kind": "chat",
+      "name": "Baidu Qianfan",
+      "note": "ernie-speed/lite free · China region"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://spark-api-open.xf-yun.com/v1",
+      "id": "spark",
+      "keyless": false,
+      "keysUrl": "https://console.xfyun.cn",
+      "kind": "chat",
+      "name": "iFlytek Spark",
+      "note": "Spark Lite free · use the API password as the key"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.hyperbolic.xyz/v1",
+      "id": "hyperbolic",
+      "keyless": false,
+      "keysUrl": "https://app.hyperbolic.xyz",
+      "kind": "chat",
+      "name": "Hyperbolic",
+      "note": "open models · small trial credit"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.upstage.ai/v1/solar",
+      "id": "upstage",
+      "keyless": false,
+      "keysUrl": "https://console.upstage.ai",
+      "kind": "chat",
+      "name": "Upstage Solar",
+      "note": "Solar models · trial credits"
+    },
+    {
+      "api": "openai",
       "auth": "x-api-key",
       "base": "https://api.search.brave.com/res/v1",
       "id": "brave",
@@ -981,6 +1058,39 @@
     },
     {
       "api": "openai",
+      "auth": "x-api-key",
+      "base": "https://google.serper.dev",
+      "id": "serper",
+      "keyless": false,
+      "keysUrl": "https://serper.dev",
+      "kind": "search",
+      "name": "Serper.dev",
+      "note": "Google SERP · 2500 free searches"
+    },
+    {
+      "api": "openai",
+      "auth": "query",
+      "base": "https://www.googleapis.com/customsearch/v1",
+      "id": "googlecse",
+      "keyless": false,
+      "keysUrl": "https://developers.google.com/custom-search/v1/overview",
+      "kind": "search",
+      "name": "Google Programmable Search",
+      "note": "100 free queries/day · set the search-engine ID (cx) in the extra field"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://s.jina.ai",
+      "id": "jina",
+      "keyless": false,
+      "keysUrl": "https://jina.ai",
+      "kind": "search",
+      "name": "Jina Search",
+      "note": "reader-style search · free tier"
+    },
+    {
+      "api": "openai",
       "auth": "bearer",
       "base": "https://api.sws.speechify.ai/v1",
       "id": "speechify",
@@ -992,6 +1102,61 @@
     },
     {
       "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.elevenlabs.io/v1",
+      "id": "elevenlabs",
+      "keyless": false,
+      "keysUrl": "https://elevenlabs.io",
+      "kind": "tts",
+      "name": "ElevenLabs",
+      "note": "~10k characters/month free · TTS"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.deepgram.com/v1",
+      "id": "deepgram",
+      "keyless": false,
+      "keysUrl": "https://console.deepgram.com",
+      "kind": "tts",
+      "name": "Deepgram",
+      "note": "$200 credit · Aura TTS + Nova STT"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.cartesia.ai",
+      "id": "cartesia",
+      "keyless": false,
+      "keysUrl": "https://play.cartesia.ai",
+      "kind": "tts",
+      "name": "Cartesia",
+      "note": "Sonic TTS · free monthly credits"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.voyageai.com/v1",
+      "id": "voyage",
+      "keyless": false,
+      "keysUrl": "https://dash.voyageai.com",
+      "kind": "other",
+      "name": "Voyage AI",
+      "note": "embeddings only · 200M free tokens · set model voyage-3.5-lite"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://api.jina.ai/v1",
+      "id": "jinaemb",
+      "keyless": false,
+      "keysUrl": "https://jina.ai",
+      "kind": "other",
+      "name": "Jina Embeddings",
+      "note": "embeddings only · free token tier · model jina-embeddings-v3"
+    },
+    {
+      "api": "openai",
       "auth": "x-api-key",
       "base": "https://api.pinecone.io",
       "id": "pinecone",
@@ -1000,6 +1165,28 @@
       "kind": "vector",
       "name": "Pinecone",
       "note": "vector DB — key storage only"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://cloud.qdrant.io",
+      "id": "qdrant",
+      "keyless": false,
+      "keysUrl": "https://cloud.qdrant.io",
+      "kind": "vector",
+      "name": "Qdrant Cloud",
+      "note": "vector DB — key storage only · free 1 GB cluster"
+    },
+    {
+      "api": "openai",
+      "auth": "bearer",
+      "base": "https://console.weaviate.cloud",
+      "id": "weaviate",
+      "keyless": false,
+      "keysUrl": "https://console.weaviate.cloud",
+      "kind": "vector",
+      "name": "Weaviate Cloud",
+      "note": "vector DB — key storage only · free sandbox"
     },
     {
       "api": "openai",

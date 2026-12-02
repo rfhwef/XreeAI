@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>XreeAI — one local endpoint, every free model</title>
-<meta name="description" content="A native Windows router that puts ~94 free AI providers behind one OpenAI/Anthropic-compatible endpoint. Single exe. Automatic failover. Live catalog feed.">
+<meta name="description" content="A native Windows router that puts ~111 free AI providers behind one OpenAI/Anthropic-compatible endpoint. Single exe. Automatic failover. Live catalog feed.">
 <style>
   :root {
     color-scheme: dark;
@@ -38,7 +38,7 @@
 <body>
 <div class="wrap">
   <h1><span class="logo">XreeAI</span></h1>
-  <p class="lead">One local endpoint. Every free model. A single native Windows exe that routes chat across ~94 free AI providers with automatic failover.</p>
+  <p class="lead">One local endpoint. Every free model. A single native Windows exe that routes chat across ~111 free AI providers with automatic failover.</p>
   <p>A local OpenAI + Anthropic compatible API on <code>127.0.0.1:8789/v1</code>. Your tools talk to Xree; Xree finds a provider that answers.</p>
 
   <h2>Install</h2>
@@ -51,7 +51,7 @@ scoop install xreeai</code></pre>
     <div class="panel"><h3>Failover chain</h3><p>Point any client at one base URL. On a 429, a timeout, or a dead key it moves to the next provider mid-request.</p></div>
     <div class="panel"><h3>Live catalog feed</h3><p>New free providers and model fixes arrive at startup from a signed-off JSON feed. No rebuild to pick them up.</p></div>
     <div class="panel"><h3>Quota caps</h3><p>Set a daily or monthly request/token cap per provider. At the cap the provider pauses itself and the chain skips it.</p></div>
-    <div class="panel"><h3>Seven-tool setup</h3><p>One click generates the config for Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code and Pi.</p></div>
+    <div class="panel"><h3>Thirteen-tool setup</h3><p>One click generates the config for Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code, Pi, Codex CLI, Cursor, Aider, Continue, Zed and JetBrains.</p></div>
     <div class="panel"><h3>Native Windows</h3><p>Tray icon, global hotkey, headless mode, portable data dir. Ctrl+Alt+X opens the UI.</p></div>
     <div class="panel"><h3>Small by design</h3><p>~3.8&nbsp;MB exe, ~15&nbsp;MB idle. Measured, raw runs published.</p></div>
   </div>

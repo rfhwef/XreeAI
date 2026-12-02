@@ -1,6 +1,6 @@
 # XreeAI
 
-A lightweight Windows desktop app that routes chat across **94 free AI providers** with automatic chain fallback, plus a local **OpenAI- and Anthropic-compatible** API server.
+A lightweight Windows desktop app that routes chat across **111 free AI providers** with automatic chain fallback, plus a local **OpenAI- and Anthropic-compatible** API server.
 
 Point it at any model, and if that model or provider fails it silently moves down your fallback chain until one answers. No cloud account, no backend — the app is a single native executable that hosts its own UI and API.
 
@@ -37,7 +37,7 @@ scoop install xreeai
 
 ## Features
 
-- **94 providers** — free tiers, trials and relays. 82 chat/LLM, 7 web-search, TTS, vector and special providers.
+- **111 providers** — free tiers, trials and relays. 89 chat/LLM, 10 web-search, 4 speech, 3 vector, 2 embeddings-only and 3 special providers.
 - **Live catalog feed** — at startup the app pulls [`catalog.json`](catalog.json) from this repo and merges it over the compiled registry, so new providers and model fixes land without a rebuild. Entries are validated at the boundary (id shape, kind, API dialect, HTTPS base) and a bad feed changes nothing. Cached to `data/catalog.json`; toggle in Settings, refresh from **Settings → Live catalog feed**. Override the URL with `XREE_CATALOG_URL`.
 - **Per-provider quota caps** — set daily/monthly request and token caps per provider in **Settings → Provider quotas**. At the cap the provider pauses itself, the chain skips it, and it resumes when the UTC period rolls over. Counters persist in `data/quota.json`. The quotas table shows today's requests/tokens against each cap so you can see headroom at a glance.
 - **Multiple keys per provider** — paste extra keys for the same provider (one per line) in **Manage**. Each request round-robins across the keys, and a key that answers `401`/`403`/`429` is skipped for a fresh one before the provider is dropped, so a per-key free-tier limit doesn't take the provider out of rotation.
@@ -51,9 +51,9 @@ scoop install xreeai
 - **Usage dashboard** — per-request log with provider, model, status, latency, **time-to-first-token** and tokens. Six summary cards (requests, failures, p50 latency, p95 latency, average TTFT, today), a per-provider analytics table (requests / failures / p50 / p95 / avg TTFT), and today's counts (`GET /api/usage`).
 - **Five-tab UI** — Chat, Manage (API keys), Server, Usage, Settings.
 - **Manage filters** — search, *No credit card*, *Already added*, *Enabled*, multi-select.
-- **Local API server** — drop-in OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) endpoints with streaming and optional bearer auth, so any OpenAI/Anthropic SDK or tool can use your free providers. Also serves `/v1/audio/transcriptions` (Groq Whisper) and a machine-readable `GET /v1/openapi.json` with a browsable `GET /v1/docs`.
-- **Web grounding** — optional Brave / Tavily / Exa / Firecrawl / Linkup / Parallel / SerpAPI search injected into prompts with citations.
-- **Text-to-speech** — speak replies via Speechify, keyless Google TTS fallback.
+- **Local API server** — drop-in OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) endpoints with streaming and optional bearer auth, so any OpenAI/Anthropic SDK or tool can use your free providers. Also serves `/v1/audio/transcriptions` (Groq Whisper, else Deepgram Nova) and a machine-readable `GET /v1/openapi.json` with a browsable `GET /v1/docs`.
+- **Web grounding** — optional Brave / Tavily / Exa / Firecrawl / Linkup / Parallel / SerpAPI / Serper / Google Programmable Search / Jina search injected into prompts with citations.
+- **Text-to-speech** — speak replies via Speechify, ElevenLabs, Deepgram or Cartesia, keyless Google TTS fallback.
 - **Keys encrypted at rest** — saved keys are sealed with Windows DPAPI for the current user, stored as `enc:` blobs in the config.
 - **Tray + start with Windows** — a system-tray icon opens the UI or quits; right-click gives quick routing (pin a provider from the tray, or back to Auto) and an API server toggle. `Ctrl+Alt+X` opens the UI from anywhere. Optional run-at-login and a single-instance guard per data directory (a second launch raises the first window instead of starting another server).
 - **Headless + portable + service** — `--headless` runs the API server with no tray and no browser (ideal for a service); `--data <dir>`, `--portable` or `XREE_DATA` keep config, keys and logs wherever you point them; `--port <n>` sets the UI port. `--install-service` / `--uninstall-service` register or remove a Windows service named **XreeAI** that runs `--service --headless --no-browser` at boot (admin required to install).
@@ -171,7 +171,7 @@ In the **Server** tab, set host/port (default `127.0.0.1:8789`), optionally a be
 | `POST /v1/embeddings` | embeddings — forwarded to chain providers, `provider:model` pins one |
 | `POST /v1/images/generations` | image generation — keyless via Pollinations, or pin a provider with `model` |
 | `POST /v1/audio/speech` | text-to-speech — Speechify when a key is saved, else keyless Google TTS |
-| `POST /v1/audio/transcriptions` | speech-to-text — forwarded to Groq Whisper (`whisper-large-v3-turbo`) with your Groq key; needs a saved Groq key |
+| `POST /v1/audio/transcriptions` | speech-to-text — Groq Whisper (`whisper-large-v3-turbo`) when a Groq key is saved, else Deepgram Nova |
 | `GET /v1/models` | chain entries + cached provider models |
 | `GET /v1/openapi.json` | OpenAPI 3.0.3 spec for this API (unauthenticated) |
 | `GET /v1/docs` | browsable endpoint reference (unauthenticated) |
@@ -251,23 +251,44 @@ To refresh the Pages copy: run the script, then copy `bench/results.json` to `do
 Grouped by role. Free tiers and trials only; providers with no free access were excluded. The live catalog feed can add more at runtime.
 
 <details>
-<summary><b>Chat / LLM (82)</b></summary>
+<summary><b>Chat / LLM (89)</b></summary>
 
-OpenRouter (`openrouter`), Groq (`groq`), Google AI Studio (`google`), Mistral (`mistral`), Cohere (`cohere`), NVIDIA NIM (`nvidia`), Cloudflare Workers AI (`cloudflare`), OVH AI Endpoints (`ovh`), Requesty (`requesty`), Zhipu AI (`zhipu`), Pollinations (`pollinations`), AI Horde (`aihorde`), Agnes AI (`agnes`), Aion Labs (`aion`), BazaarLink (`bazaarlink`), Kilo Gateway (`kilo`), ModelScope (`modelscope`), AMD Radeon Cloud (`radeon`), Routeway (`routeway`), SEA-LION (`sealion`), UnoRouter (`unorouter`), xKiro (`xkiro`), ElectronHub (`electronhub`), Router9 (`router9`), Septor Labs (`septor`), CLOD (`clod`), BlazeAPI (`blaze`), Api.Airforce (`airforce`), DreamPrompting (`dreamprompting`), ACLIDE (`aclide`), Moondream (`moondream`), LLMTR (`llmtr`), BlockRun (`blockrun`), Typhoon (`typhoon`), Inferbase (`inferbase`), Kenari (`kenari`), KiosAPI (`kiosapi`), Cerebras (`cerebras`), SambaNova (`sambanova`), Together AI (`together`), DeepInfra (`deepinfra`), GitHub Models (`github`), Fireworks (`fireworks`), Novita AI (`novita`), glhf.chat (`glhf`), Chutes (`chutes`), Moonshot (`moonshot`), Scaleway (`scaleway`), SiliconFlow (`siliconflow`), Z.ai (`zai`), Alibaba Model Studio (`dashscope`), LLM7 (`llm7`), OpenCode Zen (`opencodezen`), Arli AI (`arliai`), Nebius AI Studio (`nebius`), Inference.net (`inferencenet`), Hugging Face (`huggingface`), Ollama Cloud (`ollama`), MegaNova AI (`meganova`), Gitee AI (`gitee`), Vercel AI Gateway (`vercel`), TokenReply (`tokenreply`), LiteRouter (`literouter`), Composite (`composite`), Cline (`cline`), OrcaRouter (`orcarouter`), InferX (`inferx`), SandBase (`sandbase`), Nous Portal (`nousportal`), CrowLLM (`crowllm`), Dahl Inference (`dahl`), Zro (`zro`), Infron (`infron`), HiLinkup (`hilinkup`), APInex (`apinex`), Yeta (`yeta`), Free.ai (`freeai`), Gizmo (`gizmo`), SimpleLLM (`simplellm`), Waterfall (`waterfall`), Logfare (`logfare`), Keenable (`keenable`)
-
-</details>
-
-<details>
-<summary><b>Web search / grounding (7)</b></summary>
-
-Brave Search (`brave`), Tavily (`tavily`), Exa (`exa`), Firecrawl (`firecrawl`), Linkup (`linkup`), Parallel (`parallel`), SerpSearch (`serpsearch`)
+OpenRouter (`openrouter`), Groq (`groq`), Google AI Studio (`google`), Mistral (`mistral`), Cohere (`cohere`), NVIDIA NIM (`nvidia`), Cloudflare Workers AI (`cloudflare`), OVH AI Endpoints (`ovh`), Requesty (`requesty`), Zhipu AI (`zhipu`), Pollinations (`pollinations`), AI Horde (`aihorde`), Agnes AI (`agnes`), Aion Labs (`aion`), BazaarLink (`bazaarlink`), Kilo Gateway (`kilo`), ModelScope (`modelscope`), AMD Radeon Cloud (`radeon`), Routeway (`routeway`), SEA-LION (`sealion`), UnoRouter (`unorouter`), xKiro (`xkiro`), ElectronHub (`electronhub`), Router9 (`router9`), Septor Labs (`septor`), CLOD (`clod`), BlazeAPI (`blaze`), Api.Airforce (`airforce`), DreamPrompting (`dreamprompting`), ACLIDE (`aclide`), Moondream (`moondream`), LLMTR (`llmtr`), BlockRun (`blockrun`), Typhoon (`typhoon`), Inferbase (`inferbase`), Kenari (`kenari`), KiosAPI (`kiosapi`), Cerebras (`cerebras`), SambaNova (`sambanova`), Together AI (`together`), DeepInfra (`deepinfra`), GitHub Models (`github`), Fireworks (`fireworks`), Novita AI (`novita`), glhf.chat (`glhf`), Chutes (`chutes`), Moonshot (`moonshot`), Scaleway (`scaleway`), SiliconFlow (`siliconflow`), Z.ai (`zai`), Alibaba Model Studio (`dashscope`), LLM7 (`llm7`), OpenCode Zen (`opencodezen`), Arli AI (`arliai`), Nebius AI Studio (`nebius`), Inference.net (`inferencenet`), Hugging Face (`huggingface`), Ollama Cloud (`ollama`), MegaNova AI (`meganova`), Gitee AI (`gitee`), Vercel AI Gateway (`vercel`), TokenReply (`tokenreply`), LiteRouter (`literouter`), Composite (`composite`), Cline (`cline`), OrcaRouter (`orcarouter`), InferX (`inferx`), SandBase (`sandbase`), Nous Portal (`nousportal`), CrowLLM (`crowllm`), Dahl Inference (`dahl`), Zro (`zro`), Infron (`infron`), HiLinkup (`hilinkup`), APInex (`apinex`), Yeta (`yeta`), Free.ai (`freeai`), Gizmo (`gizmo`), SimpleLLM (`simplellm`), Waterfall (`waterfall`), Logfare (`logfare`), Keenable (`keenable`), MiniMax (`minimax`), Tencent Hunyuan (`hunyuan`), Volcengine Ark (`ark`), Baidu Qianfan (`qianfan`), iFlytek Spark (`spark`), Hyperbolic (`hyperbolic`), Upstage Solar (`upstage`)
 
 </details>
 
 <details>
-<summary><b>Other (5)</b></summary>
+<summary><b>Web search / grounding (10)</b></summary>
 
-Speechify — text-to-speech (`speechify`), Pinecone — vector DB key storage (`pinecone`), HAL-X (`halx`), AI SENSE (`aisense`), JamAI Base (`jamai`)
+Brave Search (`brave`), Tavily (`tavily`), Exa (`exa`), Firecrawl (`firecrawl`), Linkup (`linkup`), Parallel (`parallel`), SerpSearch (`serpsearch`), Serper.dev (`serper`), Google Programmable Search (`googlecse`), Jina Search (`jina`)
+
+</details>
+
+<details>
+<summary><b>Speech (4)</b></summary>
+
+Speechify (`speechify`), ElevenLabs (`elevenlabs`), Deepgram — Aura TTS + Nova STT (`deepgram`), Cartesia — Sonic TTS (`cartesia`)
+
+</details>
+
+<details>
+<summary><b>Embeddings (2)</b></summary>
+
+Voyage AI (`voyage`), Jina Embeddings (`jinaemb`)
+
+</details>
+
+<details>
+<summary><b>Vector (3)</b></summary>
+
+Pinecone (`pinecone`), Qdrant Cloud (`qdrant`), Weaviate Cloud (`weaviate`) — key storage only
+
+</details>
+
+<details>
+<summary><b>Special (3)</b></summary>
+
+HAL-X (`halx`), AI SENSE (`aisense`), JamAI Base (`jamai`)
 
 </details>
 

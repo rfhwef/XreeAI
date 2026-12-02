@@ -188,6 +188,8 @@ const std::vector<CapPick>& embeddingPicks() {
         {"together", "BAAI/bge-large-en-v1.5"},
         {"deepinfra", "BAAI/bge-base-en-v1.5"},
         {"siliconflow", "BAAI/bge-m3"},
+        {"voyage", "voyage-3.5-lite"},
+        {"jinaemb", "jina-embeddings-v3"},
     };
     return v;
 }
@@ -868,7 +870,7 @@ json webSearch(AppState& st, const std::string& forced, const std::string& q, st
         }
     }
     if (pid.empty()) {
-        err = "no search provider configured (Manage → add a key for Brave, Tavily, Exa, Firecrawl, Linkup or Parallel)";
+        err = "no search provider configured (Manage → add a key for Brave, Tavily, Exa, Firecrawl, Linkup, Parallel, Serper, Google CSE or Jina)";
         return results;
     }
     Provider prov;
@@ -993,6 +995,52 @@ json webSearch(AppState& st, const std::string& forced, const std::string& q, st
                 json j = json::parse(resp.body);
                 for (auto& r : j["organic_results"])
                     pushRes(r.value("title", ""), r.value("link", ""), r.value("snippet", ""));
+            } catch (...) {
+            }
+        }
+    } else if (pid == "serper") {
+        req.method = "POST";
+        req.url = "https://google.serper.dev/search";
+        req.headers.push_back({"Content-Type", "application/json"});
+        req.headers.push_back({"X-API-KEY", sk.front()});
+        req.body = json{{"q", q}, {"num", 5}}.dump();
+        resp = httpRequest(req);
+        if (resp.status == 200) {
+            try {
+                json j = json::parse(resp.body);
+                for (auto& r : j["organic"])
+                    pushRes(r.value("title", ""), r.value("link", ""), r.value("snippet", ""));
+            } catch (...) {
+            }
+        }
+    } else if (pid == "googlecse") {
+        std::string cx = trim(cfg.extra);
+        if (cx.empty()) {
+            err = "googlecse: set the search-engine ID (cx) in the provider's extra field";
+            return results;
+        }
+        req.method = "GET";
+        req.url = "https://www.googleapis.com/customsearch/v1?key=" + urlEncode(sk.front()) + "&cx=" +
+                  urlEncode(cx) + "&q=" + urlEncode(q) + "&num=5";
+        resp = httpRequest(req);
+        if (resp.status == 200) {
+            try {
+                json j = json::parse(resp.body);
+                for (auto& r : j["items"])
+                    pushRes(r.value("title", ""), r.value("link", ""), r.value("snippet", ""));
+            } catch (...) {
+            }
+        }
+    } else if (pid == "jina") {
+        req.method = "GET";
+        req.url = "https://s.jina.ai/?q=" + urlEncode(q);
+        req.headers.push_back({"Authorization", "Bearer " + sk.front()});
+        resp = httpRequest(req);
+        if (resp.status == 200) {
+            try {
+                json j = json::parse(resp.body);
+                for (auto& r : j["data"])
+                    pushRes(r.value("title", ""), r.value("url", ""), r.value("content", ""));
             } catch (...) {
             }
         }
@@ -1271,6 +1319,111 @@ void handleUiProviderTest(AppState& st, const HttpRequest& req, HttpResponse& re
     resp.sendJson(200, json{{"ok", true}, {"models", 0}, {"note", "key stored — live check not available for this provider type"}}.dump());
 }
 
+std::string speechifyVoice(const std::string& v);
+
+struct TtsResult {
+    bool ok = false;
+    std::string audio;
+    std::string error;
+};
+
+const std::vector<std::string>& ttsProviderOrder() {
+    static const std::vector<std::string> v = {"speechify", "elevenlabs", "deepgram", "cartesia"};
+    return v;
+}
+
+TtsResult ttsSynthesize(AppState& st, const std::string& pid, const std::string& input, const std::string& voice) {
+    TtsResult out;
+    ProviderCfg cfg = providerCfg(st, pid);
+    auto ks = keysOf(cfg);
+    if (ks.empty()) {
+        out.error = pid + ": no key saved";
+        return out;
+    }
+    const std::string key = ks.front();
+    HttpReq r;
+    r.method = "POST";
+    r.receiveTimeoutMs = 120000;
+    r.headers.push_back({"Content-Type", "application/json"});
+    if (pid == "speechify") {
+        r.url = "https://api.sws.speechify.ai/v1/audio/speech";
+        r.headers.push_back({"Authorization", "Bearer " + key});
+        r.body = json{{"input", input}, {"voice_id", speechifyVoice(voice)}, {"audio_format", "mp3"}}.dump();
+    } else if (pid == "elevenlabs") {
+        std::string vid = voice;
+        if (vid == "alloy" || vid == "nova") vid = "21m00Tcm4TlvDq8ikWAM";
+        else if (vid == "onyx") vid = "pNInz6obpgDQGcFmaJgB";
+        else if (vid == "echo") vid = "ErXwobaYiN019PkySvjV";
+        else if (vid == "fable") vid = "EXAVITQu4vr4xnSDxMaL";
+        else if (vid == "shimmer") vid = "MF3mGyEYCl7XYWbV9V6O";
+        else if (vid.size() < 15) vid = "21m00Tcm4TlvDq8ikWAM";
+        r.url = "https://api.elevenlabs.io/v1/text-to-speech/" + urlEncode(vid) + "?output_format=mp3_44100_128";
+        r.headers.push_back({"xi-api-key", key});
+        r.body = json{{"text", input}, {"model_id", "eleven_turbo_v2_5"}}.dump();
+    } else if (pid == "deepgram") {
+        std::string model = voice.rfind("aura-", 0) == 0 ? voice : "aura-asteria-en";
+        r.url = "https://api.deepgram.com/v1/speak?model=" + urlEncode(model);
+        r.headers.push_back({"Authorization", "Token " + key});
+        r.body = json{{"text", input}}.dump();
+    } else if (pid == "cartesia") {
+        std::string vid = voice.find('-') != std::string::npos ? voice : "a0e99841-438c-4a64-b679-ae501e7d6091";
+        r.url = "https://api.cartesia.ai/tts/bytes";
+        r.headers.push_back({"X-API-Key", key});
+        r.headers.push_back({"Cartesia-Version", "2025-04-16"});
+        r.body = json{{"model_id", "sonic-2"},
+                      {"transcript", input},
+                      {"voice", json{{"mode", "id"}, {"id", vid}}},
+                      {"output_format",
+                       json{{"container", "mp3"}, {"bit_rate", 128000}, {"sample_rate", 44100}}}}
+                     .dump();
+    } else {
+        out.error = pid + ": unsupported TTS provider";
+        return out;
+    }
+
+    int64_t t0 = nowMs();
+    HttpResp hr = httpRequest(r);
+    UsageEvent ev;
+    ev.ts = t0;
+    ev.kind = "audio";
+    ev.provider = pid;
+    ev.status = hr.status;
+    ev.latencyMs = (int)(nowMs() - t0);
+    if (hr.status != 200) {
+        out.error = pid + " HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body);
+        ev.error = out.error;
+        recordUsage(st, ev);
+        return out;
+    }
+    if (pid == "speechify") {
+        try {
+            json j = json::parse(hr.body);
+            std::string b64 = j.value("audio_data", "");
+            if (b64.empty() && j.contains("audio") && j["audio"].is_string()) b64 = j["audio"].get<std::string>();
+            out.audio = base64Decode(b64);
+        } catch (...) {
+            out.audio.clear();
+        }
+        if (out.audio.empty()) {
+            out.error = "speechify returned no audio";
+            ev.error = out.error;
+            recordUsage(st, ev);
+            return out;
+        }
+    } else {
+        out.audio = hr.body;
+        if (out.audio.empty()) {
+            out.error = pid + " returned empty audio";
+            ev.error = out.error;
+            recordUsage(st, ev);
+            return out;
+        }
+    }
+    recordUsage(st, ev);
+    out.ok = true;
+    return out;
+}
+
 void handleUiTts(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     std::string text = in.value("text", std::string(""));
@@ -1279,37 +1432,18 @@ void handleUiTts(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         resp.sendJson(400, json{{"error", "text required"}}.dump());
         return;
     }
-    ProviderCfg cfg = providerCfg(st, "speechify");
-    auto ttsKeys = keysOf(cfg);
-    if (ttsKeys.empty()) {
-        resp.sendJson(200, json{{"error", "Speechify key not saved (Manage tab)"}}.dump());
-        return;
-    }
-    HttpReq r;
-    r.method = "POST";
-    r.url = "https://api.sws.speechify.ai/v1/audio/speech";
-    r.headers.push_back({"Content-Type", "application/json"});
-    r.headers.push_back({"Authorization", "Bearer " + ttsKeys.front()});
-    r.body = json{{"input", text}, {"voice_id", voice}, {"audio_format", "mp3"}}.dump();
-    r.receiveTimeoutMs = 120000;
-    HttpResp hr = httpRequest(r);
-    if (hr.status != 200) {
-        resp.sendJson(200, json{{"error", "speechify HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body)}}.dump());
-        return;
-    }
-    try {
-        json j = json::parse(hr.body);
-        std::string b64 = j.value("audio_data", "");
-        if (b64.empty() && j.contains("audio")) b64 = j["audio"].is_string() ? j["audio"].get<std::string>() : "";
-        std::string mp3 = base64Decode(b64);
-        if (mp3.empty()) {
-            resp.sendJson(200, json{{"error", "speechify returned no audio"}}.dump());
+    std::string lastErr = "save a TTS key in Manage (Speechify, ElevenLabs, Deepgram or Cartesia)";
+    for (auto& pid : ttsProviderOrder()) {
+        ProviderCfg cfg = providerCfg(st, pid);
+        if (keysOf(cfg).empty()) continue;
+        TtsResult t = ttsSynthesize(st, pid, text, voice);
+        if (t.ok) {
+            resp.send(200, "audio/mpeg", t.audio);
             return;
         }
-        resp.send(200, "audio/mpeg", mp3);
-    } catch (...) {
-        resp.sendJson(200, json{{"error", "speechify returned invalid JSON"}}.dump());
+        lastErr = t.error;
     }
+    resp.sendJson(200, json{{"error", lastErr}}.dump());
 }
 
 void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
@@ -2637,34 +2771,16 @@ void handleAudioSpeech(AppState& st, const HttpRequest& req, HttpResponse& resp)
         return;
     }
 
-    ProviderCfg scfg = providerCfg(st, "speechify");
     std::string spErr;
-    if (!scfg.key.empty()) {
-        HttpReq r;
-        r.method = "POST";
-        r.url = "https://api.sws.speechify.ai/v1/audio/speech";
-        r.headers.push_back({"Content-Type", "application/json"});
-        r.headers.push_back({"Authorization", "Bearer " + scfg.key});
-        r.body = json{{"input", input}, {"voice_id", speechifyVoice(voice)}, {"audio_format", "mp3"}}.dump();
-        r.receiveTimeoutMs = 120000;
-        HttpResp hr = httpRequest(r);
-        if (hr.status == 200) {
-            try {
-                json j = json::parse(hr.body);
-                std::string b64 = j.value("audio_data", "");
-                if (b64.empty() && j.contains("audio") && j["audio"].is_string()) b64 = j["audio"].get<std::string>();
-                std::string mp3 = base64Decode(b64);
-                if (!mp3.empty()) {
-                    resp.send(200, "audio/mpeg", mp3);
-                    return;
-                }
-                spErr = "speechify returned no audio";
-            } catch (...) {
-                spErr = "speechify returned invalid JSON";
-            }
-        } else {
-            spErr = "speechify HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body);
+    for (auto& pid : ttsProviderOrder()) {
+        ProviderCfg tcfg = providerCfg(st, pid);
+        if (keysOf(tcfg).empty()) continue;
+        TtsResult t = ttsSynthesize(st, pid, input, voice);
+        if (t.ok) {
+            resp.send(200, "audio/mpeg", t.audio);
+            return;
         }
+        spErr = t.error;
     }
 
     std::string mp3;
@@ -2678,7 +2794,7 @@ void handleAudioSpeech(AppState& st, const HttpRequest& req, HttpResponse& resp)
         if (hr.status != 200 || hr.body.empty()) {
             std::string err = "keyless TTS failed: HTTP " + std::to_string(hr.status);
             if (!spErr.empty()) err += " (" + spErr + ")";
-            err += " — save a Speechify key in Manage, or pin a provider with model 'provider:model'";
+            err += " — save a TTS key in Manage (Speechify, ElevenLabs, Deepgram or Cartesia), or pin a provider with model 'provider:model'";
             UsageEvent ev;
             ev.ts = nowMs();
             ev.kind = "audio";
@@ -2969,19 +3085,89 @@ std::string rewriteMultipartField(const std::string& body, const std::string& fi
     return out;
 }
 
-void handleTranscriptions(AppState& st, const HttpRequest& req, HttpResponse& resp) {
-    ProviderCfg cfg = providerCfg(st, "groq");
-    auto ks = keysOf(cfg);
-    if (ks.empty()) {
-        resp.sendJson(502, errBody("transcription needs a Groq key (Manage → Groq)").dump());
-        return;
+bool multipartFilePart(const std::string& body, const std::string& ct, std::string& bytes, std::string& mime) {
+    size_t bp = ct.find("boundary=");
+    if (bp == std::string::npos) return false;
+    std::string boundary = trim(ct.substr(bp + 9));
+    if (!boundary.empty() && boundary.front() == '"') boundary.erase(0, 1);
+    size_t q = boundary.find_first_of(";\"");
+    if (q != std::string::npos) boundary.erase(q);
+    if (boundary.empty()) return false;
+    size_t p = body.find("name=\"file\"");
+    if (p == std::string::npos) return false;
+    size_t h = body.find("\r\n\r\n", p);
+    if (h == std::string::npos) return false;
+    size_t s = h + 4;
+    size_t e = body.find("\r\n--" + boundary, s);
+    if (e == std::string::npos) e = body.size();
+    size_t cp = body.find("Content-Type:", p);
+    if (cp != std::string::npos && cp < h) {
+        size_t ce = body.find("\r\n", cp);
+        mime = trim(body.substr(cp + 13, ce - (cp + 13)));
     }
-    std::string body = rewriteMultipartField(req.body, "model", "whisper-large-v3-turbo");
+    if (mime.empty()) mime = "application/octet-stream";
+    bytes = body.substr(s, e - s);
+    return !bytes.empty();
+}
+
+void handleTranscriptions(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     std::string ct = req.header("content-type");
     if (ct.empty()) {
         resp.sendJson(400, errBody("multipart/form-data body required").dump());
         return;
     }
+    ProviderCfg cfg = providerCfg(st, "groq");
+    auto ks = keysOf(cfg);
+    ProviderCfg dcfg = providerCfg(st, "deepgram");
+    auto dks = keysOf(dcfg);
+    if (ks.empty() && dks.empty()) {
+        resp.sendJson(502, errBody("transcription needs a Groq or Deepgram key (Manage)").dump());
+        return;
+    }
+    if (ks.empty()) {
+        std::string audio, mime;
+        if (!multipartFilePart(req.body, ct, audio, mime)) {
+            resp.sendJson(400, errBody("multipart/form-data with a 'file' part required").dump());
+            return;
+        }
+        HttpReq dr;
+        dr.method = "POST";
+        dr.url = "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true";
+        dr.headers.push_back({"Content-Type", mime});
+        dr.headers.push_back({"Authorization", "Token " + dks.front()});
+        dr.body = audio;
+        dr.receiveTimeoutMs = 180000;
+        int64_t dt0 = nowMs();
+        HttpResp dhr = httpRequest(dr);
+        bool dok = dhr.status >= 200 && dhr.status < 300;
+        recordStat(st, "deepgram", dok, (int)(nowMs() - dt0), dok ? "" : extractApiError(dhr.body));
+        if (dhr.status == 429) applyCooldown(st, "deepgram", 429, retryAfterFrom(dhr.headers));
+        UsageEvent dev;
+        dev.ts = nowMs();
+        dev.kind = "audio";
+        dev.provider = "deepgram";
+        dev.model = "nova-3";
+        dev.status = dhr.status;
+        dev.latencyMs = (int)(nowMs() - dt0);
+        dev.error = dok ? "" : extractApiError(dhr.body);
+        recordUsage(st, dev);
+        if (!dok) {
+            resp.sendJson(dhr.status ? dhr.status : 502,
+                          errBody("transcription (deepgram): " + extractApiError(dhr.body)).dump());
+            return;
+        }
+        std::string transcript;
+        try {
+            json j = json::parse(dhr.body);
+            transcript = j["results"]["channels"][0]["alternatives"][0].value("transcript", "");
+        } catch (...) {
+        }
+        resp.sendJson(200,
+                      json{{"text", transcript}, {"xree_route", json{{"provider", "deepgram"}, {"model", "nova-3"}}}}
+                          .dump());
+        return;
+    }
+    std::string body = rewriteMultipartField(req.body, "model", "whisper-large-v3-turbo");
     HttpReq r;
     r.method = "POST";
     r.url = "https://api.groq.com/openai/v1/audio/transcriptions";
@@ -3026,7 +3212,7 @@ const char* kOpenApiJson = R"JSON({
     "/v1/embeddings": {"post": {"summary": "OpenAI embeddings", "responses": {"200": {"description": "embedding list"}}}},
     "/v1/images/generations": {"post": {"summary": "Image generation", "responses": {"200": {"description": "image"}}}},
     "/v1/audio/speech": {"post": {"summary": "Text to speech", "responses": {"200": {"description": "audio/mpeg"}}}},
-    "/v1/audio/transcriptions": {"post": {"summary": "Speech to text via Groq whisper (multipart/form-data)", "responses": {"200": {"description": "transcript"}}}},
+    "/v1/audio/transcriptions": {"post": {"summary": "Speech to text via Groq Whisper or Deepgram Nova (multipart/form-data)", "responses": {"200": {"description": "transcript"}}}},
     "/v1/models": {"get": {"summary": "List models from the chain and enabled providers", "responses": {"200": {"description": "model list"}}}},
     "/health": {"get": {"summary": "Liveness probe", "responses": {"200": {"description": "ok"}}}}
   },
