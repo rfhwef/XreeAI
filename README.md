@@ -4,7 +4,7 @@ A lightweight Windows desktop app that routes chat across **94 free AI providers
 
 Point it at any model, and if that model or provider fails it silently moves down your fallback chain until one answers. No cloud account, no backend — the app is a single native executable that hosts its own UI and API.
 
-> Download: see [Releases](https://github.com/rfhwef/XreeAI/releases). Benchmark: [rfhwef.github.io/XreeAI/bench](https://rfhwef.github.io/XreeAI/bench/).
+> Download: see [Releases](https://github.com/rfhwef/XreeAI/releases). Benchmark: [rfhwef.github.io/XreeAI/bench](https://rfhwef.github.io/XreeAI/bench/). Honest comparison: [XreeAI vs FreeLLMAPI](https://rfhwef.github.io/XreeAI/comparison/).
 
 ---
 
@@ -281,6 +281,7 @@ bench/
 docs/
   index.html      Pages landing page
   bench/          Pages benchmark (reads results.json)
+  comparison/     honest XreeAI vs FreeLLMAPI page
 packaging/
   winget/         winget manifests (portable installer)
   scoop/          Scoop manifest

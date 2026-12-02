@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XreeAI vs FreeLLMAPI — an honest comparison</title>
+<meta name="description" content="Side-by-side comparison of XreeAI and FreeLLMAPI: reach, footprint, routing, rate limits, API surface, platforms. Facts dated, sources linked, wins given where they are due.">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d12; --panel: #12151d; --line: #1f2430;
+    --text: #dfe3ee; --dim: #8a93a8; --dim2: #5d667a;
+    --accent: #7aa2ff; --good: #6ee7a8; --warn: #f5c26b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 56px 24px 80px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
+  h2 { font-size: 17px; margin: 44px 0 12px; letter-spacing: -0.01em; }
+  p { color: var(--dim); margin: 10px 0; }
+  .sub { color: var(--dim2); font-size: 13px; margin: 0 0 32px; }
+  .lead { color: var(--text); font-size: 17px; max-width: 760px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim2); font-weight: 500; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; }
+  th.x { color: var(--accent); }
+  tr:last-child td { border-bottom: 0; }
+  td:first-child { color: var(--dim); width: 21%; }
+  td.val { color: var(--text); }
+  .win-x { border-left: 2px solid var(--good); }
+  .win-f { border-left: 2px solid var(--warn); }
+  .tie { border-left: 2px solid var(--line); }
+  .tag { font-size: 11px; color: var(--dim2); text-transform: uppercase; letter-spacing: 0.06em; }
+  code { font: inherit; background: #0e1118; border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+  ul { color: var(--dim); padding-left: 20px; }
+  li { margin: 6px 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 720px) { .two { grid-template-columns: 1fr; } td:first-child { width: 30%; } }
+  .panel h3 { margin: 0 0 10px; font-size: 14px; }
+  .panel.x h3 { color: var(--good); }
+  .panel.f h3 { color: var(--warn); }
+  .note { font-size: 12.5px; color: var(--dim2); }
+  footer { margin-top: 56px; color: var(--dim2); font-size: 12px; border-top: 1px solid var(--line); padding-top: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>XreeAI vs FreeLLMAPI</h1>
+  <p class="sub">Facts dated 2026-12-02. FreeLLMAPI's column is quoted from its public repository and README; XreeAI's column is measured by <a href="../bench/">our benchmark</a>. Wins are marked where they are due, in both directions.</p>
+
+  <p class="lead">FreeLLMAPI is the bigger project, by every measure of reach and maturity. XreeAI is the smaller binary. If you want the widest stack of free models and run anywhere, FreeLLMAPI wins. If you want one native Windows exe with no runtime, the live catalog free instead of on a 30-day delay, and a published benchmark, XreeAI is that.</p>
+
+  <h2>Head to head</h2>
+  <div class="panel" style="padding:0;overflow-x:auto">
+    <table>
+      <thead>
+        <tr><th>Dimension</th><th>XreeAI</th><th>FreeLLMAPI</th><th>Edge</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Maturity</td>
+          <td class="val">New. 0 stars, one release line, one maintainer.</td>
+          <td class="val">61,192 stars, hundreds of contributors, six translated READMEs, CI, releases since early 2026.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Runtime</td>
+          <td class="val">One statically linked C++20 exe. No runtime, no package manager, no service manager.</td>
+          <td class="val">Node 20+ (TypeScript). Ships as Docker image, desktop app, Microsoft Store, iOS, Android.</td>
+          <td class="tie">Tie by need</td>
+        </tr>
+        <tr>
+          <td>Footprint</td>
+          <td class="val">3.79 MB exe. 15.4 MB idle working set. 226 ms cold start to a live UI. <span class="note">(measured, see bench)</span></td>
+          <td class="val">~40 MB RSS idle at the router process. Exe size not published.</td>
+          <td class="win-x">XreeAI</td>
+        </tr>
+        <tr>
+          <td>Platforms</td>
+          <td class="val">Windows 10/11 x64 only.</td>
+          <td class="val">Windows, macOS, Linux, Raspberry Pi. Docker. Mobile apps.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Providers</td>
+          <td class="val">94 compiled providers: 82 chat, 7 search, TTS, vector, 3 special. Plus any custom OpenAI-compatible endpoint.</td>
+          <td class="val">87 providers, 736 model families, 1,313 endpoints. Custom OpenAI-compatible chat, embedding, image and audio endpoints.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Model catalog updates</td>
+          <td class="val">Live JSON feed fetched at startup from the public repo. Free, no account, effective immediately. Cache fallback offline.</td>
+          <td class="val">Signed feed synced twice a day. Free installs get a monthly snapshot — a new model arrives 30 days late. Same-day is the $19/yr premium tier.</td>
+          <td class="win-x">XreeAI</td>
+        </tr>
+        <tr>
+          <td>Routing</td>
+          <td class="val">Ordered chain with health scoring (success rate, latency, consecutive failures). Mid-stream failure splices the next candidate into the same response. Tray quick-route pinning.</td>
+          <td class="val">Six strategies, per-model speed/capability/reliability scores, cooldowns, key rotation across keys of the same provider. <code>fusion</code> model fans out to a panel and judges the drafts.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Free-tier limits</td>
+          <td class="val">Manual daily/monthly request and token caps per provider. At the cap the provider hard-pauses and the chain skips it until the UTC period rolls.</td>
+          <td class="val">Learns providers' RPM/RPD/TPM/TPD ceilings per key and routes to stay under them, with per-key usage tracking.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Key storage</td>
+          <td class="val">Windows DPAPI, sealed for the current user, stored as <code>enc:</code> blobs in one JSON config.</td>
+          <td class="val">AES-256-GCM in SQLite, decrypted in memory per request; apps only see one unified bearer token.</td>
+          <td class="tie">Tie</td>
+        </tr>
+        <tr>
+          <td>API surface</td>
+          <td class="val">OpenAI chat completions, Anthropic messages, embeddings, images, speech, models, health. Streaming both dialects.</td>
+          <td class="val">The above plus <code>/v1/responses</code>, <code>/v1/completions</code>, video generation, audio transcription, native Gemini <code>/v1beta</code>, Ollama emulation, an MCP server, and interactive OpenAPI docs.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Client setup</td>
+          <td class="val">Generates ready config for Claude Code, Qoder, OpenCode, Kilo Code, Cline, Roo Code and Pi from the Server tab, with your port and token filled in. Copy or download.</td>
+          <td class="val">Documented compatibility with a wider agent list (Codex CLI, Gemini CLI, Cursor, Aider and more). Setup is config you write from the docs.</td>
+          <td class="win-x">XreeAI <span class="tag">(fewer tools, zero typing)</span></td>
+        </tr>
+        <tr>
+          <td>Windows integration</td>
+          <td class="val">Tray quick-route menu, API server toggle, global <code>Ctrl+Alt+X</code>, <code>--headless</code>, <code>--port</code>, <code>--data</code>, <code>--portable</code>, per-data-dir single instance.</td>
+          <td class="val">Menu-bar/tray desktop app with a stats popover, signed Store build, self-updating installer, portable zip. Cross-platform.</td>
+          <td class="win-x">XreeAI <span class="tag">(Windows depth)</span></td>
+        </tr>
+        <tr>
+          <td>UI</td>
+          <td class="val">Embedded 75 KB single-page UI, five tabs, served from the exe.</td>
+          <td class="val">React dashboard: playground, chain manager, p50/p95/TTFT analytics over 24h–90d, 60 languages, login-gated, dark/light.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Ops</td>
+          <td class="val">One JSON config plus quota and catalog caches. Nothing to supervise; close the window to stop.</td>
+          <td class="val">SQLite DB, cache, encrypted backups, key health checks, bulk import/export, declarative startup config, PM2/systemd/Docker Compose.</td>
+          <td class="win-f">FreeLLMAPI</td>
+        </tr>
+        <tr>
+          <td>Published benchmark</td>
+          <td class="val">Yes — script, raw runs and methodology on <a href="../bench/">the benchmark page</a>. Re-run and diff.</td>
+          <td class="val">None published. Numbers above are from its README.</td>
+          <td class="win-x">XreeAI</td>
+        </tr>
+        <tr>
+          <td>License</td>
+          <td class="val">MIT.</td>
+          <td class="val">MIT.</td>
+          <td class="tie">Tie</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Where each one wins</h2>
+  <div class="two">
+    <div class="panel x">
+      <h3>Pick XreeAI if</h3>
+      <ul>
+        <li>You are on Windows and want a single exe, not a Node tree, Docker image or store app.</li>
+        <li>Startup and memory matter — 3.79 MB on disk, 15.4 MB idle, 226 ms to a live UI, all measured and published.</li>
+        <li>You want new free providers and model fixes the day they land, without a subscription. The catalog feed is free and immediate.</li>
+        <li>You want the tray menu, a global hotkey, headless mode and a portable data dir out of the box.</li>
+        <li>You want to read the whole thing — one C++ codebase, no framework layers.</li>
+      </ul>
+    </div>
+    <div class="panel f">
+      <h3>Pick FreeLLMAPI if</h3>
+      <ul>
+        <li>You are not on Windows, or you want the same router on a laptop, a server and a phone.</li>
+        <li>You want the widest model reach — 1,313 endpoints, 736 model families, per-key quota learning.</li>
+        <li>You need surfaces XreeAI does not speak: <code>/v1/responses</code>, video, transcription, Gemini native, Ollama emulation, MCP, <code>fusion</code>.</li>
+        <li>You want a real analytics dashboard, compression pipeline and sticky sessions.</li>
+        <li>You want a project with 61k stars, many contributors and six languages of documentation.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>What the numbers mean</h2>
+  <div class="panel">
+    <p>XreeAI's footprint figures come from <a href="../bench/">the benchmark</a>: median of five cold starts to the first <code>200</code> on <code>/api/state</code>, private working set from <code>tasklist</code>, 200 serial loopback requests. The script is in the repo and the raw runs are published. FreeLLMAPI's ~40 MB RSS is its own README figure; no exe size or cold-start number is published to compare against.</p>
+    <p>Provider counts are not endpoint counts. XreeAI counts 94 providers because that is what its registry holds; FreeLLMAPI counts 87 providers and 1,313 model endpoints. Neither number is a quality score.</p>
+    <p class="note">Corrections: this page is in the repo — open an issue with the specific claim and a source. Facts quoted from the FreeLLMAPI repository as of 2026-12-02: <a href="https://github.com/tashfeenahmed/freellmapi">github.com/tashfeenahmed/freellmapi</a>.</p>
+  </div>
+
+  <footer>
+    <a href="../">XreeAI</a> · <a href="../bench/">Benchmark</a> · <a href="https://github.com/rfhwef/XreeAI">Source</a>
+  </footer>
+</div>
+</body>
+</html>
