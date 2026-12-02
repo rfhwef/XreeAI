@@ -1,13 +1,13 @@
 {
     "##": "Bump version, url and hash together on each release.",
-    "version": "1.3.1",
+    "version": "1.5.0",
     "description": "Multi-provider AI router with fallback, a local web UI, and OpenAI/Anthropic-compatible endpoints.",
     "homepage": "https://github.com/rfhwef/XreeAI",
     "license": "Proprietary",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/rfhwef/XreeAI/releases/download/v1.3.1/XreeAI.exe",
-            "hash": "2a282d519afc69e1eec4e34d7ac41846664fb8b022ec129266c4d0ef1e63851d"
+            "url": "https://github.com/rfhwef/XreeAI/releases/download/v1.5.0/XreeAI.exe",
+            "hash": "abb0346958438a5ee15d21f7185a60d2c088b4da47f6243ad21e90462a6601c7"
         }
     },
     "bin": "XreeAI.exe",
