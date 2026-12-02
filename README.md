@@ -26,12 +26,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 
 Installs to `%LOCALAPPDATA%\XreeAI`, adds Desktop and Start Menu shortcuts, and launches the app. Run the script directly for options: `-Version 1.1.0`, `-InstallDir <path>`, `-NoLaunch`, `-NoShortcuts`. The download is verified against the release's published SHA256 before it is moved into place.
 
-winget (after the manifests in [`packaging/winget`](packaging/winget) are accepted into `microsoft/winget-pkgs`):
-
-```bat
-winget install rfhwef.XreeAI
-```
-
 Scoop (live now, from [`rfhwef/scoop-bucket`](https://github.com/rfhwef/scoop-bucket)):
 
 ```powershell

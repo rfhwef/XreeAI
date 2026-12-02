@@ -6,8 +6,8 @@
     .\packaging\gen-winget.ps1 -Exe .\build\XreeAI.exe -Version 1.3.0 -Validate
 
   Version defaults to the project() line in CMakeLists.txt. The installer URL is
-  rewritten to the matching GitHub release so the manifests can be submitted to
-  microsoft/winget-pkgs as-is.
+  rewritten to the matching GitHub release so the manifests are ready to publish
+  as-is.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
