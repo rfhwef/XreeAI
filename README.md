@@ -105,7 +105,6 @@ The binary lands in `build/XreeAI.exe`.
 
 ### Packaging
 
-- `packaging/gen-winget.ps1 -Exe build\XreeAI.exe [-Version x.y.z] [-Validate]` reads the project version, computes the SHA256 and writes the winget manifests in [`packaging/winget`](packaging/winget).
 - `packaging/sign.ps1 -Thumbprint <thumbprint>` (or `-Pfx <file>`) Authenticode-signs the exe with `signtool`. A code-signing certificate is required — there is none bundled.
 
 ---
@@ -296,9 +295,7 @@ docs/
   bench/          Pages benchmark (reads results.json)
   comparison/     honest XreeAI vs FreeLLMAPI page
 packaging/
-  winget/         winget manifests (portable installer)
   scoop/          Scoop manifest
-  gen-winget.ps1  fills version + SHA256 into the manifests
   sign.ps1        Authenticode signing via signtool
 install.ps1       PowerShell installer (latest release, SHA256-verified)
 ```
