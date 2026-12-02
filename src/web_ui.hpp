@@ -501,6 +501,19 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
             <tbody id="usageLog"></tbody>
           </table>
         </div>
+        <div class="row" style="margin:26px 0 10px;align-items:center">
+          <div style="flex:1">
+            <div class="h2" style="font-size:13px;margin:0">Request inspector</div>
+            <div class="sub" style="margin:2px 0 0">The exact upstream body sent to each provider for the last 50 attempts. Replay re-sends it to the same provider and model.</div>
+          </div>
+          <button class="btn ghost sm" id="inspRefresh">Refresh</button>
+        </div>
+        <div style="overflow-x:auto">
+          <table class="usg-log">
+            <thead><tr><th>Time</th><th>Provider</th><th>Model</th><th>Status</th><th>Latency</th><th></th></tr></thead>
+            <tbody id="inspList"></tbody>
+          </table>
+        </div>
       </div>
     </div></div>
   </section>
@@ -543,11 +556,48 @@ textarea.mono{font:12.5px/1.7 var(--mono);resize:vertical}
         <label class="toggle" style="margin-top:12px">
           <input type="checkbox" id="setCache"><span class="track"></span><span class="txt">Response cache — reuse identical non-stream chat completions for 10 minutes</span>
         </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setSem"><span class="track"></span><span class="txt">Semantic cache — also serve near-duplicate prompts (off by default; costs a little accuracy)</span>
+        </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setToolShim"><span class="track"></span><span class="txt">Tool-call shim — coerce text-embedded or malformed tool calls into real <code>tool_calls</code></span>
+        </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setCtx"><span class="track"></span><span class="txt">Context reroute — retry context-overflow errors on a long-context provider</span>
+        </label>
+        <label class="toggle" style="margin-top:12px">
+          <input type="checkbox" id="setReqLog"><span class="track"></span><span class="txt">Request log — write a rotating JSONL log of every upstream call</span>
+        </label>
+        <div class="grid2" style="margin-top:14px">
+          <label>Semantic threshold (0.5–1.0) <input type="number" id="setSemThresh" min="0.5" max="1" step="0.01"></label>
+          <label>Daily token budget (0 = off) <input type="number" id="setBudget" min="0" max="1000000000" step="1000"></label>
+        </div>
         <div class="row" style="margin-top:10px;gap:10px;align-items:center">
           <button class="btn ghost sm" id="catalogRefresh">Refresh catalog now</button>
           <span class="count" id="catalogMsg"></span>
         </div>
         <div class="row" style="margin-top:16px"><button class="btn" id="saveSettings">Save settings</button><span class="count" id="setMsg"></span></div>
+      </div>
+      <div class="card">
+        <div class="h2">Chain profiles</div>
+        <div class="sub">Name a chain and call it as <code>xree/&lt;name&gt;</code> (or just the bare name) from any OpenAI-compatible client. One profile per block: a name line, then its models, one per line. Blank line between profiles.</div>
+        <textarea id="profilesBox" class="mono" rows="8" spellcheck="false" placeholder="fast&#10;groq:llama-3.3-70b-versatile&#10;deepseek-4.1-flash&#10;&#10;deep&#10;openrouter:deepseek/deepseek-chat&#10;glm-5.3-flash"></textarea>
+      </div>
+      <div class="card">
+        <div class="h2">LAN clients</div>
+        <div class="sub">Share this instance on your network with per-client bearer tokens. Each key has its own daily request cap. Requires <b>Listen host</b> set to <code>0.0.0.0</code> on the Server tab.</div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
+          <label style="flex:1;min-width:140px">Label <input type="text" id="ckLabel" placeholder="phone, laptop, codex"></label>
+          <label style="width:130px">Daily cap <input type="number" id="ckCap" min="0" step="1" value="0" placeholder="0 = off"></label>
+          <button class="btn sm" id="ckGen">Generate key</button>
+        </div>
+        <div style="overflow-x:auto;margin-top:14px">
+          <table class="usg-log">
+            <thead><tr><th>Label</th><th>Key</th><th>Daily cap</th><th>Used today</th><th></th></tr></thead>
+            <tbody id="ckList"></tbody>
+          </table>
+        </div>
+        <div class="count" id="ckMsg" style="margin-top:8px"></div>
       </div>
       <div class="card">
         <div class="h2">Provider quotas</div>
@@ -631,6 +681,13 @@ async function loadState() {
   $('#setAutoUpdate').checked = st.autoUpdate !== false;
   $('#setCatalog').checked = st.catalogFeed !== false;
   $('#setCache').checked = !!st.responseCache;
+  $('#setSem').checked = !!st.semanticCache;
+  $('#setToolShim').checked = st.toolShim !== false;
+  $('#setCtx').checked = st.contextReroute !== false;
+  $('#setReqLog').checked = st.requestLog !== false;
+  $('#setSemThresh').value = st.semanticThreshold != null ? st.semanticThreshold : 0.92;
+  $('#setBudget').value = st.dailyTokenBudget || 0;
+  $('#profilesBox').value = profilesToText(st.profiles || {});
   renderCatalogStatus();
   renderQuotas();
   renderUpdate();
@@ -1290,6 +1347,29 @@ $('#catalogRefresh').addEventListener('click', async () => {
   renderCatalogStatus();
 });
 
+function profilesToText(profiles) {
+  const names = Object.keys(profiles || {});
+  return names.map(n => n + '\n' + (profiles[n] || []).join('\n')).join('\n\n');
+}
+function textToProfiles(text) {
+  const out = {};
+  const blocks = (text || '').split(/\n\s*\n/);
+  for (const b of blocks) {
+    const lines = b.split('\n').map(s => s.trim()).filter(Boolean);
+    if (lines.length < 1) continue;
+    const name = lines[0];
+    if (!name || name === '0' || /\s/.test(name)) continue;
+    out[name] = lines.slice(1);
+  }
+  return out;
+}
+function etaText(sec) {
+  if (sec == null || sec <= 0) return '';
+  if (sec < 60) return '~' + sec + 's';
+  if (sec < 3600) return '~' + Math.round(sec / 60) + 'm';
+  return '~' + (sec / 3600).toFixed(1) + 'h';
+}
+
 function renderQuotas() {
   if (!S.state) return;
   const quotas = S.state.settings.quotas || {};
@@ -1307,6 +1387,10 @@ function renderQuotas() {
     const q = quotas[p.id] || {};
     const u = used[p.id] || {};
     const cell = (k, v) => '<input type="number" min="0" step="1" data-quota="' + esc(p.id) + '" data-k="' + k + '" value="' + (v || 0) + '">';
+    const eta = [];
+    if (u.dayReqEtaSec > 0) eta.push('req in ' + etaText(u.dayReqEtaSec));
+    if (u.dayTokEtaSec > 0) eta.push('tok in ' + etaText(u.dayTokEtaSec));
+    const pressure = u.pressure > 0.01 ? ' · load ' + Math.round(u.pressure * 100) + '%' : '';
     html += '<div class="qrow">' +
       '<span class="qname" title="' + esc(p.note || '') + '">' + esc(p.name) + '</span>' +
       cell('dailyReq', q.dailyReq) + cell('dailyTokens', q.dailyTokens) +
@@ -1315,6 +1399,7 @@ function renderQuotas() {
         (u.dayReq || 0) + '/' + (q.dailyReq || '&#8734;') + ' req · ' +
         (u.dayTokens || 0) + '/' + (q.dailyTokens || '&#8734;') + ' tok' +
         (u.blocked ? ' · paused' : '') +
+        (eta.length ? ' · ' + eta.join(', ') : '') + pressure +
       '</span></div>';
   }
   $('#quotaList').innerHTML = '<div class="quota-wrap">' + html + '</div>';
@@ -1355,7 +1440,14 @@ $('#saveSettings').addEventListener('click', async () => {
     runAtLogin: $('#setLogin').checked,
     autoUpdate: $('#setAutoUpdate').checked,
     catalogFeed: $('#setCatalog').checked,
-    responseCache: $('#setCache').checked
+    responseCache: $('#setCache').checked,
+    semanticCache: $('#setSem').checked,
+    toolShim: $('#setToolShim').checked,
+    contextReroute: $('#setCtx').checked,
+    requestLog: $('#setReqLog').checked,
+    semanticThreshold: Math.min(1, Math.max(0.5, +$('#setSemThresh').value || 0.92)),
+    dailyTokenBudget: Math.max(0, Math.floor(+$('#setBudget').value || 0)),
+    profiles: textToProfiles($('#profilesBox').value)
   };
   const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
@@ -1370,6 +1462,77 @@ $('#saveSettings').addEventListener('click', async () => {
     refreshModels();
   } else toast('save failed', 'bad');
 });
+
+/* ---------------- client keys ---------------- */
+async function renderClientKeys() {
+  let j;
+  try { j = await (await fetch('/api/clientkeys')).json(); } catch (e) { return; }
+  const keys = j.keys || [];
+  if (!keys.length) {
+    $('#ckList').innerHTML = '<tr><td colspan="5" style="color:var(--dim2);padding:14px">No client keys yet.</td></tr>';
+    return;
+  }
+  $('#ckList').innerHTML = keys.map(k =>
+    '<tr>' +
+      '<td>' + esc(k.label || 'client') + '</td>' +
+      '<td><code>' + esc(k.key) + '</code></td>' +
+      '<td>' + (k.dailyReq ? k.dailyReq : '&#8734;') + '</td>' +
+      '<td>' + (k.used || 0) + (k.dailyReq ? ' / ' + k.dailyReq : '') + '</td>' +
+      '<td><button class="btn ghost sm" data-revoke="' + esc(k.key) + '">Revoke</button></td>' +
+      '</tr>').join('');
+  $$('#ckList button[data-revoke]').forEach(b => b.addEventListener('click', async () => {
+    await fetch('/api/clientkeys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'revoke', key: b.dataset.revoke }) });
+    toast('key revoked', 'ok');
+    renderClientKeys();
+  }));
+}
+$('#ckGen').addEventListener('click', async () => {
+  const body = { action: 'generate', label: ($('#ckLabel').value || '').trim() || 'client', dailyReq: Math.max(0, Math.floor(+$('#ckCap').value || 0)) };
+  const r = await fetch('/api/clientkeys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (j.ok) {
+    $('#ckMsg').textContent = 'new key: ' + j.key;
+    try { await navigator.clipboard.writeText(j.key); $('#ckMsg').textContent = 'copied: ' + j.key; } catch (e) {}
+    $('#ckLabel').value = ''; $('#ckCap').value = '0';
+    toast('client key created', 'ok');
+    renderClientKeys();
+  } else toast(j.error || 'generate failed', 'bad');
+});
+
+/* ---------------- inspector ---------------- */
+async function renderInspector() {
+  let j;
+  try { j = await (await fetch('/api/inspector')).json(); } catch (e) { return; }
+  const rows = j.entries || [];
+  if (!rows.length) {
+    $('#inspList').innerHTML = '<tr><td colspan="6" style="color:var(--dim2);padding:14px">No upstream calls captured yet.</td></tr>';
+    return;
+  }
+  const rowsHtml = rows.map(e => {
+    const ok = e.status >= 200 && e.status < 300;
+    let time = '—';
+    try { time = new Date(e.ts).toLocaleTimeString(); } catch (err) {}
+    return '<tr>' +
+      '<td>' + esc(time) + '</td>' +
+      '<td>' + esc(e.provider || '—') + '</td>' +
+      '<td><code>' + esc(e.model || '—') + '</code></td>' +
+      '<td class="' + (ok ? 'ok' : 'bad') + '">' + (e.status || '—') + '</td>' +
+      '<td>' + (e.latencyMs ? e.latencyMs + ' ms' : '—') + '</td>' +
+      '<td><button class="btn ghost sm" data-replay="' + esc(e.id) + '">Replay</button></td>' +
+      '</tr>';
+  }).join('');
+  $('#inspList').innerHTML = rowsHtml;
+  $$('#inspList button[data-replay]').forEach(b => b.addEventListener('click', async () => {
+    const id = b.dataset.replay;
+    b.textContent = '…';
+    const r = await fetch('/api/inspector/replay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    const jj = await r.json();
+    b.textContent = 'Replay';
+    if (jj.ok) toast('replay ok · ' + jj.status + ' · ' + jj.provider + ' ' + jj.model, 'ok');
+    else toast('replay failed · ' + (jj.status || '—') + ' · ' + (jj.error || ''), 'bad');
+  }));
+}
+$('#inspRefresh').addEventListener('click', renderInspector);
 
 /* ---------------- server ---------------- */
 function renderServer() {
@@ -1746,8 +1909,8 @@ function activateTab(name) {
   $$('#tabs button').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
   $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
   if (name === 'server') refreshState();
-  if (name === 'settings') renderChainPreview();
-  if (name === 'usage') renderUsage();
+  if (name === 'settings') { renderChainPreview(); renderQuotas(); renderClientKeys(); }
+  if (name === 'usage') { renderUsage(); renderInspector(); }
 }
 $('#tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]');

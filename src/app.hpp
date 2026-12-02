@@ -24,6 +24,12 @@ struct QuotaCfg {
     int monthlyTokens = 0;
 };
 
+// A named bearer token handed to one LAN client, with an optional per-day request cap.
+struct ClientKey {
+    std::string label;
+    int dailyReq = 0;  // 0 = unlimited
+};
+
 struct Settings {
     std::vector<std::string> chain;
     double temperature = 0.7;
@@ -44,7 +50,15 @@ struct Settings {
     bool autoUpdate = true;      // replace the exe with a newer release at startup
     bool catalogFeed = true;     // pull the live provider/model catalog feed
     bool responseCache = false;  // reuse identical non-stream chat completions for 10 min
-    std::map<std::string, QuotaCfg> quotas;  // per-provider caps, empty = unlimited
+    bool toolShim = true;        // coerce text-embedded/malformed tool calls to real tool_calls
+    bool contextReroute = true;  // retry context-overflow rejections on a long-context provider
+    bool semanticCache = false;  // reuse near-duplicate prompts, not just byte-identical ones
+    double semanticThreshold = 0.92;  // Jaccard similarity needed for a semantic hit
+    bool requestLog = true;      // append a rotating JSONL request log to the data dir
+    int dailyTokenBudget = 0;    // 0 = off; global token ceiling per UTC day across all providers
+    std::map<std::string, QuotaCfg> quotas;               // per-provider caps, empty = unlimited
+    std::map<std::string, std::vector<std::string>> profiles;  // named chains, select by xree/<name>
+    std::map<std::string, ClientKey> clientKeys;         // token -> LAN client
 };
 
 struct ModelCacheEntry {
@@ -107,7 +121,26 @@ struct AppState {
     std::deque<UsageEvent> usage;  // most recent first
     std::map<std::string, int> usageToday;  // provider -> requests today
     std::string usageDay;                   // YYYY-MM-DD the counters belong to
+    int64_t budgetTokensToday = 0;          // chat tokens counted against the global budget today
+    std::map<std::string, int> clientKeyUsed;  // client token -> requests today
     std::mutex usageMtx;
+
+    // Recent provider requests with their exact upstream body, for the inspector/replay view.
+    struct InspectorEntry {
+        std::string id, provider, model, suffix, body, error;
+        int status = 0;
+        int latencyMs = 0;
+        int64_t ts = 0;
+    };
+    std::deque<InspectorEntry> inspector;  // most recent first
+    std::mutex inspectorMtx;
+
+    // Near-duplicate prompt cache entries (semantic cache), guarded by cacheMtx.
+    struct SemanticEntry {
+        int64_t expires = 0;
+        std::string norm, model, body;
+    };
+    std::vector<SemanticEntry> semCache;
 
     std::vector<Provider> catalog;  // compiled registry merged with the live feed
     std::mutex catalogMtx;

@@ -10,6 +10,11 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <windows.h>
 
 using nlohmann::json;
@@ -202,6 +207,34 @@ double providerScore(const ProviderStat& s) {
     return score;
 }
 
+// How close a provider is to any configured cap, 0 = fresh, 1 = at the cap.
+// Lets the chain demote a provider before it actually 429s.
+double quotaPressure(AppState& st, const std::string& id) {
+    QuotaCfg q;
+    bool haveQ = false;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        auto it = st.settings.quotas.find(id);
+        if (it != st.settings.quotas.end()) {
+            q = it->second;
+            haveQ = true;
+        }
+    }
+    if (!haveQ) return 0.0;
+    QuotaCounter c;
+    {
+        std::lock_guard<std::mutex> lk(st.quotaMtx);
+        auto it = st.quotaUsed.find(id);
+        if (it != st.quotaUsed.end()) c = it->second;
+    }
+    double p = 0.0;
+    if (q.dailyReq > 0) p = std::max(p, (double)c.dayReq / q.dailyReq);
+    if (q.dailyTokens > 0) p = std::max(p, (double)c.dayTokens / q.dailyTokens);
+    if (q.monthlyReq > 0) p = std::max(p, (double)c.monthReq / q.monthlyReq);
+    if (q.monthlyTokens > 0) p = std::max(p, (double)c.monthTokens / q.monthlyTokens);
+    return std::clamp(p, 0.0, 1.0);
+}
+
 void orderByHealth(AppState& st, std::vector<Candidate>& cands) {
     if (cands.size() < 2) return;
     std::map<std::string, double> scores;
@@ -209,10 +242,15 @@ void orderByHealth(AppState& st, std::vector<Candidate>& cands) {
         std::lock_guard<std::mutex> lk(st.statMtx);
         for (auto& [id, s] : st.stats) scores[id] = providerScore(s);
     }
+    std::map<std::string, double> pressure;
+    for (auto& c : cands) {
+        if (pressure.count(c.provider)) continue;
+        pressure[c.provider] = quotaPressure(st, c.provider);
+    }
     std::stable_sort(cands.begin(), cands.end(), [&](const Candidate& a, const Candidate& b) {
         auto ia = scores.find(a.provider), ib = scores.find(b.provider);
-        double sa = ia == scores.end() ? 0.0 : ia->second;
-        double sb = ib == scores.end() ? 0.0 : ib->second;
+        double sa = (ia == scores.end() ? 0.0 : ia->second) + pressure[a.provider] * 120.0;
+        double sb = (ib == scores.end() ? 0.0 : ib->second) + pressure[b.provider] * 120.0;
         return sa < sb;
     });
 }
@@ -850,6 +888,461 @@ std::vector<Candidate> resolveCandidates(AppState& st, const std::vector<std::st
     return dropCooling(st, out);
 }
 
+std::string asciiLower(const std::string& s) {
+    std::string r = s;
+    for (auto& c : r) c = (char)std::tolower((unsigned char)c);
+    return r;
+}
+
+// Providers with very large context windows, used to reroute overflowed requests.
+const std::vector<CapPick>& longContextPicks() {
+    static const std::vector<CapPick> v = {
+        {"google", "gemini-2.5-flash"},
+        {"openrouter", "google/gemini-2.0-flash-exp:free"},
+        {"groq", "meta-llama/llama-4-scout-17b-16e-instruct"},
+        {"mistral", "mistral-large-latest"},
+        {"together", "meta-llama/Llama-4-Scout-17B-16E-Instruct"},
+    };
+    return v;
+}
+
+bool requestHasTools(const json& in) {
+    if (in.contains("tools") && in["tools"].is_array() && !in["tools"].empty()) return true;
+    if (in.contains("functions") && in["functions"].is_array() && !in["functions"].empty()) return true;
+    if (in.contains("tool_choice")) return true;
+    return false;
+}
+
+bool isContextOverflow(int status, const std::string& err) {
+    if (status != 400 && status != 413 && status != 422) return false;
+    std::string e = asciiLower(err);
+    static const char* keys[] = {"context length", "context_length", "maximum context",
+                                 "too many tokens", "reduce the length", "token limit",
+                                 "context window", "prompt is too long", "exceeds the maximum",
+                                 "input is too long", "too long"};
+    for (auto k : keys)
+        if (e.find(k) != std::string::npos) return true;
+    return false;
+}
+
+// Appends long-context providers not already tried, so an overflowed request has
+// somewhere bigger to go instead of dying at the first provider with a small window.
+void appendLongContext(AppState& st, std::vector<Candidate>& cands, const std::set<std::string>& tried) {
+    for (auto& c : supportedPicks(st, longContextPicks())) {
+        if (tried.count(c.provider)) continue;
+        bool dup = false;
+        for (auto& x : cands)
+            if (x.provider == c.provider && x.model == c.model) { dup = true; break; }
+        if (!dup) cands.push_back(c);
+    }
+}
+
+// ---------- tool-call normalization ----------
+
+std::string stripJsonFences(std::string s) {
+    size_t f = s.find("```");
+    if (f != std::string::npos) {
+        size_t nl = s.find('\n', f);
+        if (nl != std::string::npos) s = s.substr(nl + 1);
+        size_t e = s.rfind("```");
+        if (e != std::string::npos) s = s.substr(0, e);
+    }
+    return trim(s);
+}
+
+// Drops trailing commas that models like to leave before } or ].
+std::string repairJsonText(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == ',') {
+            size_t j = i + 1;
+            while (j < in.size() && isspace((unsigned char)in[j])) j++;
+            if (j < in.size() && (in[j] == '}' || in[j] == ']')) continue;
+        }
+        out += in[i];
+    }
+    return out;
+}
+
+// Finds the first balanced {...} run inside free text (handles prose around a JSON blob).
+bool extractJsonObject(const std::string& text, std::string& out) {
+    size_t b = text.find('{');
+    while (b != std::string::npos) {
+        int depth = 0;
+        bool inStr = false, esc = false;
+        for (size_t i = b; i < text.size(); ++i) {
+            char c = text[i];
+            if (inStr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') inStr = false;
+            } else if (c == '"') {
+                inStr = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    out = text.substr(b, i - b + 1);
+                    return true;
+                }
+            }
+        }
+        b = text.find('{', b + 1);
+    }
+    return false;
+}
+
+bool toolNameArgs(const json& j, std::string& name, json& args) {
+    if (!j.is_object()) return false;
+    if (j.contains("function") && j["function"].is_object()) {
+        auto& fn = j["function"];
+        if (fn.contains("name") && fn["name"].is_string()) {
+            name = fn["name"].get<std::string>();
+            if (fn.contains("arguments")) args = fn["arguments"];
+            else if (fn.contains("parameters")) args = fn["parameters"];
+            return !name.empty();
+        }
+    }
+    if (j.contains("name") && j["name"].is_string()) {
+        name = j["name"].get<std::string>();
+        if (j.contains("arguments")) args = j["arguments"];
+        else if (j.contains("parameters")) args = j["parameters"];
+        else if (j.contains("args")) args = j["args"];
+        return !name.empty();
+    }
+    if (j.contains("tool") && j["tool"].is_string()) {
+        name = j["tool"].get<std::string>();
+        if (j.contains("arguments")) args = j["arguments"];
+        else if (j.contains("parameters")) args = j["parameters"];
+        else if (j.contains("args")) args = j["args"];
+        return !name.empty();
+    }
+    return false;
+}
+
+// Interprets free text as a tool call ({name,arguments}, {function:{...}}, {tool,...}).
+bool toolCallFromContent(const std::string& content, json& callOut) {
+    std::string txt = stripJsonFences(content);
+    json j;
+    bool parsed = false;
+    try { j = json::parse(txt); parsed = true; } catch (...) {}
+    if (!parsed) { try { j = json::parse(repairJsonText(txt)); parsed = true; } catch (...) {} }
+    if (!parsed) {
+        std::string obj;
+        if (extractJsonObject(txt, obj)) {
+            try { j = json::parse(obj); parsed = true; } catch (...) {
+                try { j = json::parse(repairJsonText(obj)); parsed = true; } catch (...) {}
+            }
+        }
+    }
+    if (!parsed) return false;
+    std::string name;
+    json args;
+    if (j.is_array() && !j.empty() && j[0].is_object()) {
+        if (!toolNameArgs(j[0], name, args)) return false;
+    } else if (j.is_object() && j.contains("tool_calls") && j["tool_calls"].is_array() && !j["tool_calls"].empty()) {
+        if (!toolNameArgs(j["tool_calls"][0], name, args)) return false;
+    } else if (!toolNameArgs(j, name, args)) {
+        return false;
+    }
+    std::string argStr = args.is_string() ? args.get<std::string>() : (args.is_null() ? "{}" : args.dump());
+    callOut = json{{"id", "call_" + hexId(16)},
+                   {"type", "function"},
+                   {"function", json{{"name", name}, {"arguments", argStr}}}};
+    return true;
+}
+
+// Rewrites an OpenAI-shaped completion in place: text-embedded and legacy tool
+// calls become real tool_calls with finish_reason "tool_calls".
+void normalizeToolCalls(json& out) {
+    if (!out.is_object() || !out.contains("choices") || !out["choices"].is_array()) return;
+    for (auto& ch : out["choices"]) {
+        if (!ch.is_object() || !ch.contains("message") || !ch["message"].is_object()) continue;
+        json& msg = ch["message"];
+        if (msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty()) {
+            for (auto& tc : msg["tool_calls"]) {
+                if (!tc.is_object()) continue;
+                if (!tc.contains("id") || !tc["id"].is_string()) tc["id"] = "call_" + hexId(16);
+                if (!tc.contains("type") || !tc["type"].is_string()) tc["type"] = "function";
+            }
+            ch["finish_reason"] = "tool_calls";
+            continue;
+        }
+        if (msg.contains("function_call") && msg["function_call"].is_object()) {
+            auto& fc = msg["function_call"];
+            std::string name = fc.value("name", std::string(""));
+            if (!name.empty()) {
+                std::string args = fc.contains("arguments")
+                                       ? (fc["arguments"].is_string() ? fc["arguments"].get<std::string>() : fc["arguments"].dump())
+                                       : "{}";
+                msg["tool_calls"] = json::array({{{"id", "call_" + hexId(16)},
+                                                  {"type", "function"},
+                                                  {"function", json{{"name", name}, {"arguments", args}}}}});
+                msg.erase("function_call");
+                ch["finish_reason"] = "tool_calls";
+                continue;
+            }
+        }
+        if (msg.contains("content") && msg["content"].is_string()) {
+            std::string content = msg["content"].get<std::string>();
+            if (content.empty()) continue;
+            json call;
+            if (toolCallFromContent(content, call)) {
+                msg["tool_calls"] = json::array({call});
+                msg["content"] = "";
+                ch["finish_reason"] = "tool_calls";
+            }
+        }
+    }
+}
+
+json chatBodyFromMsgs(const std::vector<ChatMessage>& msgs, const ChatParams& prm, const std::string& model) {
+    json b;
+    if (!model.empty()) b["model"] = model;
+    b["messages"] = json::array();
+    for (auto& m : msgs) b["messages"].push_back(json{{"role", m.role}, {"content", m.content}});
+    b["temperature"] = prm.temperature;
+    if (prm.maxTokens > 0) b["max_tokens"] = prm.maxTokens;
+    return b;
+}
+
+// ---------- request inspector ----------
+
+void appendInspector(AppState& st, const std::string& provider, const std::string& model,
+                     const std::string& suffix, const std::string& body, int status,
+                     const std::string& error, int latencyMs) {
+    AppState::InspectorEntry e;
+    e.id = hexId(12);
+    e.ts = nowMs();
+    e.provider = provider;
+    e.model = model;
+    e.suffix = suffix;
+    e.body = body.size() > 65536 ? body.substr(0, 65536) : body;
+    e.status = status;
+    e.error = error.size() > 400 ? error.substr(0, 400) : error;
+    e.latencyMs = latencyMs;
+    std::lock_guard<std::mutex> lk(st.inspectorMtx);
+    st.inspector.push_front(e);
+    while (st.inspector.size() > 50) st.inspector.pop_back();
+}
+
+json inspectorListJson(AppState& st) {
+    json arr = json::array();
+    std::lock_guard<std::mutex> lk(st.inspectorMtx);
+    for (auto& e : st.inspector) {
+        arr.push_back(json{{"id", e.id},
+                           {"ts", e.ts},
+                           {"provider", e.provider},
+                           {"model", e.model},
+                           {"suffix", e.suffix},
+                           {"status", e.status},
+                           {"latencyMs", e.latencyMs},
+                           {"tokens", estTokens(e.body)},
+                           {"error", e.error},
+                           {"body", e.body}});
+    }
+    return arr;
+}
+
+// ---------- semantic (near-duplicate) cache ----------
+
+std::string normPromptBody(const json& in) {
+    std::string s = in.value("model", std::string("")) + "\n";
+    if (in.contains("messages") && in["messages"].is_array()) {
+        for (auto& m : in["messages"]) {
+            if (!m.is_object()) continue;
+            s += m.value("role", std::string("")) + ":" + asciiLower(contentToString(m.value("content", json::object()))) + "\n";
+        }
+    }
+    if (in.contains("prompt")) {
+        std::string p = in["prompt"].is_string() ? in["prompt"].get<std::string>() : in["prompt"].dump();
+        s += "prompt:" + asciiLower(p) + "\n";
+    }
+    std::string out;
+    bool sp = false;
+    for (char ch : s) {
+        if (!isalnum((unsigned char)ch)) {
+            if (!sp) { out += ' '; sp = true; }
+        } else {
+            out += (char)tolower((unsigned char)ch);
+            sp = false;
+        }
+    }
+    return trim(out);
+}
+
+std::set<std::string> wordSet(const std::string& s) {
+    std::set<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (isalnum((unsigned char)c)) cur += c;
+        else if (!cur.empty()) { out.insert(cur); cur.clear(); }
+    }
+    if (!cur.empty()) out.insert(cur);
+    return out;
+}
+
+double jaccard(const std::set<std::string>& a, const std::set<std::string>& b) {
+    if (a.empty() || b.empty()) return 0.0;
+    int inter = 0;
+    for (auto& x : a)
+        if (b.count(x)) inter++;
+    int uni = (int)(a.size() + b.size()) - inter;
+    return uni > 0 ? (double)inter / uni : 0.0;
+}
+
+// ---------- global token budget ----------
+
+bool budgetExceeded(AppState& st, std::string* why) {
+    int budget = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        budget = st.settings.dailyTokenBudget;
+    }
+    if (budget <= 0) return false;
+    std::lock_guard<std::mutex> lk(st.usageMtx);
+    int64_t used = (st.usageDay == utcDay()) ? st.budgetTokensToday : 0;
+    if (used < budget) return false;
+    if (why)
+        *why = "daily token budget reached (" + std::to_string(used) + "/" + std::to_string(budget) +
+               " tokens) — resets at UTC midnight";
+    return true;
+}
+
+// ---------- rotating JSONL request log ----------
+
+void appendRequestLog(AppState& st, const UsageEvent& ev) {
+    bool on = true;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        on = st.settings.requestLog;
+    }
+    if (!on) return;
+    static std::mutex logMtx;
+    std::lock_guard<std::mutex> lk(logMtx);
+    namespace fs = std::filesystem;
+    std::string path = pathJoin(st.dataDir, "requests.log");
+    std::error_code ec;
+    auto sz = fs::exists(path, ec) ? fs::file_size(path, ec) : 0;
+    if (!ec && sz > 5000000) {
+        std::string p1 = pathJoin(st.dataDir, "requests.log.1");
+        std::string p2 = pathJoin(st.dataDir, "requests.log.2");
+        fs::remove(p2, ec);
+        if (fs::exists(p1, ec)) fs::rename(p1, p2, ec);
+        fs::rename(path, p1, ec);
+    }
+    json line = {{"ts", ev.ts},
+                 {"kind", ev.kind},
+                 {"provider", ev.provider},
+                 {"model", ev.model},
+                 {"status", ev.status},
+                 {"latencyMs", ev.latencyMs},
+                 {"ttftMs", ev.ttftMs},
+                 {"inTok", ev.inTokens},
+                 {"outTok", ev.outTokens},
+                 {"error", ev.error}};
+    std::ofstream f(path, std::ios::app | std::ios::binary);
+    if (f) f << line.dump() << "\n";
+}
+
+// ---------- Prometheus metrics ----------
+
+std::string metricsText(AppState& st) {
+    std::ostringstream o;
+    o << "# HELP xree_requests_total Provider requests by outcome\n";
+    o << "# TYPE xree_requests_total counter\n";
+    std::map<std::string, ProviderStat> stats;
+    {
+        std::lock_guard<std::mutex> lk(st.statMtx);
+        stats = st.stats;
+    }
+    for (auto& [id, s] : stats) {
+        o << "xree_requests_total{provider=\"" << id << "\",status=\"ok\"} " << s.ok << "\n";
+        o << "xree_requests_total{provider=\"" << id << "\",status=\"fail\"} " << s.fail << "\n";
+        o << "xree_latency_ema_ms{provider=\"" << id << "\"} " << (int)s.emaMs << "\n";
+        o << "xree_cooldown_ms{provider=\"" << id << "\"} " << cooldownMs(st, id) << "\n";
+    }
+    json q = quotaStatusJson(st);
+    for (auto& [id, v] : q.items()) {
+        o << "xree_quota_day_requests{provider=\"" << id << "\"} " << v.value("dayReq", 0) << "\n";
+        o << "xree_quota_day_tokens{provider=\"" << id << "\"} " << v.value("dayTokens", 0) << "\n";
+        o << "xree_quota_pressure{provider=\"" << id << "\"} " << v.value("pressure", 0.0) << "\n";
+    }
+    int64_t budgetUsed = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.usageMtx);
+        budgetUsed = st.budgetTokensToday;
+    }
+    int budget = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        budget = st.settings.dailyTokenBudget;
+    }
+    o << "xree_budget_tokens_today " << budgetUsed << "\n";
+    o << "xree_budget_tokens_limit " << budget << "\n";
+    return o.str();
+}
+
+// ---------- model capability matrix ----------
+
+json modelInfo(const std::string& id) {
+    std::string l = asciiLower(id);
+    auto has = [&](const char* s) { return l.find(s) != std::string::npos; };
+    int ctx = 32768;
+    if (has("gemini")) ctx = 1048576;
+    else if (has("llama-4")) ctx = 1048576;
+    else if (has("claude")) ctx = 200000;
+    else if (has("gpt-4.1") || has("gpt-4o") || has("gpt-5") || has("o3") || has("o1")) ctx = 128000;
+    else if (has("qwen")) ctx = 131072;
+    else if (has("kimi") || has("k2")) ctx = 131072;
+    else if (has("glm")) ctx = 131072;
+    else if (has("deepseek")) ctx = 65536;
+    else if (has("mistral-large")) ctx = 131072;
+    else if (has("command")) ctx = 128000;
+    else if (has("llama-3")) ctx = 131072;
+    bool vision = has("vision") || has("llava") || has("pixtral") || has("gemini") || has("gpt-4o") ||
+                  has("gpt-4.1") || has("claude-3") || has("qwen-vl") || has("moondream") ||
+                  has("internvl") || has("minicpm-v");
+    bool tools = !(has("embed") || has("whisper") || has("tts") || has("audio") || has("guard"));
+    return json{{"context_length", ctx},
+                {"capabilities", json{{"tools", tools}, {"vision", vision}}},
+                {"free", true}};
+}
+
+// ---------- LAN client keys ----------
+
+// Counts one request against a named client key and enforces its daily cap.
+bool clientQuotaAllow(AppState& st, const std::string& token, std::string* why) {
+    ClientKey ck;
+    bool named = false;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        auto it = st.settings.clientKeys.find(token);
+        if (it != st.settings.clientKeys.end()) {
+            ck = it->second;
+            named = true;
+        }
+    }
+    if (!named) return true;
+    std::lock_guard<std::mutex> lk(st.usageMtx);
+    std::string day = nowDay();
+    if (st.usageDay != day) {
+        st.usageDay = day;
+        st.usageToday.clear();
+        st.clientKeyUsed.clear();
+        st.budgetTokensToday = 0;
+    }
+    int& used = st.clientKeyUsed[token];
+    if (ck.dailyReq > 0 && used >= ck.dailyReq) {
+        if (why) *why = "client key '" + ck.label + "' daily request cap reached";
+        return false;
+    }
+    used++;
+    return true;
+}
+
 // ---------- web search ----------
 
 json webSearch(AppState& st, const std::string& forced, const std::string& q, std::string& err) {
@@ -1119,12 +1612,20 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
     };
     int64_t deadline = nowMs() + 240000;
     std::vector<std::string> errs;
+    std::set<std::string> tried;
+    bool rerouted = false;
+    bool ctxReroute = false;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        ctxReroute = st.settings.contextReroute;
+    }
     for (size_t i = 0; i < cands.size(); ++i) {
         if (nowMs() > deadline) {
             errs.push_back("route deadline exceeded");
             break;
         }
-        auto& c = cands[i];
+        Candidate c = cands[i];
+        tried.insert(c.provider);
         Provider prov;
         if (!findAnyProvider(st, c.provider, prov)) continue;
         const Provider* p = &prov;
@@ -1168,6 +1669,8 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
             else if (p->api == "anthropic") r = attemptAnthropic(*p, cfg, base, c.model, msgs, prm, onTok);
             else r = attemptOpenAI(*p, cfg, base, c.model, msgs, prm, onTok);
             recordStat(st, c.provider, r.ok, (int)(nowMs() - tk), r.error);
+            appendInspector(st, c.provider, c.model, "/chat/completions",
+                            chatBodyFromMsgs(msgs, prm, c.model).dump(), r.status, r.error, (int)(nowMs() - tk));
             if (r.ok) break;
             // Rotate only when the rejection is key-scoped (bad key, per-key rate limit).
             // A missing model or a dead endpoint will fail the same way on every key.
@@ -1176,6 +1679,10 @@ ChatRun runChain(AppState& st, std::vector<ChatMessage> msgs, const std::vector<
         // Cool down the whole provider only when every key failed; a 429 from one
         // key that another key cleared is not a provider-wide outage.
         if (!r.ok) applyCooldown(st, c.provider, r.status, r.retryAfterSec);
+        if (!r.ok && ctxReroute && !rerouted && isContextOverflow(r.status, r.error)) {
+            rerouted = true;
+            appendLongContext(st, cands, tried);
+        }
         if (r.ok) {
             run.ok = true;
             run.provider = c.provider;
@@ -1209,6 +1716,12 @@ json settingsJson(const Settings& s) {
                               {"dailyTokens", q.dailyTokens},
                               {"monthlyReq", q.monthlyReq},
                               {"monthlyTokens", q.monthlyTokens}};
+    json profiles = json::object();
+    for (auto& [name, chain] : s.profiles)
+        profiles[name] = chain;
+    json clientKeys = json::array();
+    for (auto& [key, ck] : s.clientKeys)
+        clientKeys.push_back(json{{"key", key}, {"label", ck.label}, {"dailyReq", ck.dailyReq}});
     return json{{"chain", s.chain},
                 {"temperature", s.temperature},
                 {"maxTokens", s.maxTokens},
@@ -1228,7 +1741,15 @@ json settingsJson(const Settings& s) {
                 {"autoUpdate", s.autoUpdate},
                 {"catalogFeed", s.catalogFeed},
                 {"responseCache", s.responseCache},
-                {"quotas", quotas}};
+                {"toolShim", s.toolShim},
+                {"contextReroute", s.contextReroute},
+                {"semanticCache", s.semanticCache},
+                {"semanticThreshold", s.semanticThreshold},
+                {"requestLog", s.requestLog},
+                {"dailyTokenBudget", s.dailyTokenBudget},
+                {"quotas", quotas},
+                {"profiles", profiles},
+                {"clientKeys", clientKeys}};
 }
 
 ChatParams chatParamsFrom(const json& in, const Settings& s) {
@@ -1496,6 +2017,51 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
                 st.respCache.clear();
             }
         }
+        if (in.contains("toolShim") && in["toolShim"].is_boolean()) s.toolShim = in["toolShim"].get<bool>();
+        if (in.contains("contextReroute") && in["contextReroute"].is_boolean()) s.contextReroute = in["contextReroute"].get<bool>();
+        if (in.contains("semanticCache") && in["semanticCache"].is_boolean()) {
+            s.semanticCache = in["semanticCache"].get<bool>();
+            if (!s.semanticCache) {
+                std::lock_guard<std::mutex> clk(st.cacheMtx);
+                st.semCache.clear();
+            }
+        }
+        if (in.contains("semanticThreshold") && in["semanticThreshold"].is_number())
+            s.semanticThreshold = std::clamp(in["semanticThreshold"].get<double>(), 0.5, 1.0);
+        if (in.contains("requestLog") && in["requestLog"].is_boolean()) s.requestLog = in["requestLog"].get<bool>();
+        if (in.contains("dailyTokenBudget") && in["dailyTokenBudget"].is_number())
+            s.dailyTokenBudget = std::clamp(in["dailyTokenBudget"].get<int>(), 0, 1000000000);
+        if (in.contains("profiles") && in["profiles"].is_object()) {
+            s.profiles.clear();
+            for (auto& [name, arr] : in["profiles"].items()) {
+                if (name.empty() || name.size() > 32 || !arr.is_array()) continue;
+                std::vector<std::string> chain;
+                for (auto& v : arr) {
+                    if (!v.is_string()) continue;
+                    std::string e = trim(v.get<std::string>());
+                    if (!e.empty()) chain.push_back(e);
+                    if (chain.size() >= 40) break;
+                }
+                if (!chain.empty()) s.profiles[name] = chain;
+            }
+        }
+        if (in.contains("clientKeys") && in["clientKeys"].is_array()) {
+            s.clientKeys.clear();
+            int n = 0;
+            for (auto& v : in["clientKeys"]) {
+                if (!v.is_object() || n >= 32) continue;
+                std::string key = trim(v.value("key", std::string("")));
+                if (key.empty() || key.size() > 128) continue;
+                ClientKey ck;
+                ck.label = trim(v.value("label", std::string("client")));
+                if (ck.label.size() > 48) ck.label = ck.label.substr(0, 48);
+                ck.dailyReq = v.contains("dailyReq") && v["dailyReq"].is_number()
+                                  ? std::clamp(v["dailyReq"].get<int>(), 0, 100000000)
+                                  : 0;
+                s.clientKeys[key] = ck;
+                n++;
+            }
+        }
         if (in.contains("quotas") && in["quotas"].is_object()) {
             s.quotas.clear();
             for (auto& [id, q] : in["quotas"].items()) {
@@ -1514,8 +2080,8 @@ void handleUiConfig(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         }
         if (in.contains("lastProvider") && in["lastProvider"].is_string()) s.lastProvider = in["lastProvider"].get<std::string>();
         if (in.contains("lastModel") && in["lastModel"].is_string()) s.lastModel = in["lastModel"].get<std::string>();
-        // Binding to all interfaces with no token would expose the API to the LAN.
-        if (s.apiHost == "0.0.0.0" && s.apiToken.empty()) s.apiHost = "127.0.0.1";
+        // Binding to all interfaces with no credential would expose the API to the LAN.
+        if (s.apiHost == "0.0.0.0" && s.apiToken.empty() && s.clientKeys.empty()) s.apiHost = "127.0.0.1";
         newPort = s.apiPort;
         newHost = s.apiHost;
         settingsOut = settingsJson(s);
@@ -1733,19 +2299,35 @@ json importKeys(AppState& st, const std::string& body) {
 
 // ---------- API server (OpenAI + Anthropic compatible) ----------
 
-bool apiAuthorized(AppState& st, const HttpRequest& req) {
+bool apiAuthorized(AppState& st, const HttpRequest& req, std::string* authToken = nullptr) {
     std::string token;
+    std::vector<std::string> clientTokens;
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         token = st.settings.apiToken;
+        for (auto& [k, v] : st.settings.clientKeys) clientTokens.push_back(k);
     }
-    if (token.empty()) return true;
+    if (token.empty() && clientTokens.empty()) {
+        if (authToken) authToken->clear();
+        return true;
+    }
+    std::string presented;
     std::string a = req.header("authorization");
     std::string prefix = "Bearer ";
-    if (a.size() > prefix.size() && a.compare(0, prefix.size(), prefix) == 0 && a.substr(prefix.size()) == token)
+    if (a.size() > prefix.size() && a.compare(0, prefix.size(), prefix) == 0) presented = a.substr(prefix.size());
+    if (presented.empty()) presented = req.header("x-api-key");
+    if (presented.empty()) presented = req.header("api-key");
+    if (presented.empty()) return false;
+    if (!token.empty() && presented == token) {
+        if (authToken) *authToken = "master";
         return true;
-    if (req.header("x-api-key") == token) return true;
-    if (req.header("api-key") == token) return true;
+    }
+    for (auto& k : clientTokens) {
+        if (presented == k) {
+            if (authToken) *authToken = k;
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1767,6 +2349,14 @@ ApiRoute resolveApiModel(AppState& st, const std::string& modelIn) {
     }
     if (m.empty() || m == "auto" || m == "chain" || m == "xree" || m == "xree-auto")
         return ApiRoute{chain, "", ""};
+    // Named chain profile: "xree/<name>" or a bare profile name selects that chain.
+    std::string pname = m.rfind("xree/", 0) == 0 ? m.substr(5) : m;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        auto it = st.settings.profiles.find(pname);
+        if (!pname.empty() && it != st.settings.profiles.end() && !it->second.empty())
+            return ApiRoute{it->second, "", ""};
+    }
     size_t colon = m.find(':');
     if (colon != std::string::npos) {
         Provider known;
@@ -1825,11 +2415,24 @@ std::vector<Candidate> chatCandidates(AppState& st, const ApiRoute& route, const
 }
 
 // Posts the body to <provider base><suffix> along the candidate list until one answers 2xx.
+// Appends long-context providers after a context-overflow rejection, and (when
+// normalizeTools is set) rewrites text-embedded tool calls into real tool_calls.
 ApiPass passThroughCands(AppState& st, const std::string& suffix, json body,
-                         const std::vector<Candidate>& cands, const std::string& kind) {
+                         std::vector<Candidate> cands, const std::string& kind,
+                         bool normalizeTools = false) {
     ApiPass out;
     std::string errs;
-    for (auto& c : cands) {
+    std::set<std::string> tried;
+    bool rerouted = false;
+    bool toolsOn = false, ctxReroute = false;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        toolsOn = st.settings.toolShim;
+        ctxReroute = st.settings.contextReroute;
+    }
+    for (size_t idx = 0; idx < cands.size(); ++idx) {
+        Candidate c = cands[idx];
+        tried.insert(c.provider);
         Provider p;
         if (!findAnyProvider(st, c.provider, p) || p.api != "openai") continue;
         ProviderCfg cfg = providerCfg(st, p.id);
@@ -1860,14 +2463,16 @@ ApiPass passThroughCands(AppState& st, const std::string& suffix, json body,
             int64_t t0 = nowMs();
             hr = httpRequest(r);
             bool ok = hr.status >= 200 && hr.status < 300;
-            recordStat(st, p.id, ok, (int)(nowMs() - t0), ok ? "" : extractApiError(hr.body));
+            int lat = (int)(nowMs() - t0);
+            recordStat(st, p.id, ok, lat, ok ? "" : extractApiError(hr.body));
+            appendInspector(st, p.id, c.model, suffix, bodyText, hr.status, ok ? "" : extractApiError(hr.body), lat);
             UsageEvent ev;
             ev.ts = nowMs();
             ev.kind = kind;
             ev.provider = p.id;
             ev.model = c.model;
             ev.status = hr.status;
-            ev.latencyMs = (int)(nowMs() - t0);
+            ev.latencyMs = lat;
             ev.error = ok ? "" : extractApiError(hr.body);
             ev.inTokens = estTokens(bodyText);
             ev.outTokens = ok ? estTokens(hr.body) : 0;
@@ -1880,14 +2485,27 @@ ApiPass passThroughCands(AppState& st, const std::string& suffix, json body,
         if (hr.status >= 200 && hr.status < 300) {
             out.ok = true;
             out.status = hr.status;
-            out.body = hr.body;
             out.contentType = hr.headers.count("content-type") ? hr.headers.at("content-type") : "application/json";
+            out.body = hr.body;
             out.provider = p.id;
             out.model = c.model;
+            if (normalizeTools && toolsOn) {
+                try {
+                    json oj = json::parse(out.body);
+                    normalizeToolCalls(oj);
+                    out.body = oj.dump();
+                } catch (...) {
+                }
+            }
             return out;
         }
+        std::string apiErr = extractApiError(hr.body);
         errs += c.provider + (c.model.empty() ? "" : "/" + c.model) + " HTTP " + std::to_string(hr.status) + ": " +
-                extractApiError(hr.body) + "; ";
+                apiErr + "; ";
+        if (ctxReroute && !rerouted && isContextOverflow(hr.status, apiErr)) {
+            rerouted = true;
+            appendLongContext(st, cands, tried);
+        }
     }
     out.error = errs.empty() ? "no provider with a saved key supports this endpoint" : trim(errs);
     return out;
@@ -1907,13 +2525,22 @@ ApiPass passThrough(AppState& st, const std::string& suffix, json body,
 
 // Streams an upstream OpenAI-compatible SSE response straight through to the client,
 // failing over between candidates before the first byte commits.
-bool streamPassthrough(AppState& st, const std::vector<Candidate>& cands, json body,
+bool streamPassthrough(AppState& st, std::vector<Candidate> cands, json body,
                        HttpResponse& resp, ChatRun& run, bool& sseOut) {
     std::string errs;
     bool downStarted = false;
     bool clientGone = false;
     int64_t startMs = nowMs();
-    for (auto& c : cands) {
+    std::set<std::string> tried;
+    bool rerouted = false;
+    bool ctxReroute = false;
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        ctxReroute = st.settings.contextReroute;
+    }
+    for (size_t idx = 0; idx < cands.size(); ++idx) {
+        Candidate c = cands[idx];
+        tried.insert(c.provider);
         if (clientGone) break;
         Provider prov;
         if (!findAnyProvider(st, c.provider, prov) || prov.api != "openai") continue;
@@ -2000,10 +2627,16 @@ bool streamPassthrough(AppState& st, const std::vector<Candidate>& cands, json b
                 errs += c.provider + ": mid-stream " + (hr.error.empty() ? std::string("interrupted") : hr.error) + "; ";
                 break;
             }
-            recordStat(st, prov.id, false, (int)(nowMs() - t0), extractApiError(hr.body));
-            errs += c.provider + " HTTP " + std::to_string(hr.status) + ": " + extractApiError(hr.body) + "; ";
+            std::string sErr = extractApiError(hr.body);
+            recordStat(st, prov.id, false, (int)(nowMs() - t0), sErr);
+            appendInspector(st, prov.id, c.model, "/chat/completions", reqBody, hr.status, sErr, (int)(nowMs() - t0));
+            errs += c.provider + " HTTP " + std::to_string(hr.status) + ": " + sErr + "; ";
             lastStatus = hr.status;
             lastRetry = retryAfterFrom(hr.headers);
+            if (ctxReroute && !rerouted && isContextOverflow(hr.status, sErr)) {
+                rerouted = true;
+                appendLongContext(st, cands, tried);
+            }
             if (hr.status != 401 && hr.status != 403 && hr.status != 429) break;
         }
         if (clientGone) break;
@@ -2021,6 +2654,48 @@ bool streamPassthrough(AppState& st, const std::vector<Candidate>& cands, json b
     return false;
 }
 
+// Emits a complete (possibly tool-call) message as an SSE stream, so a tool request
+// that had to go upstream non-streamed still reaches streaming clients correctly.
+void synthesizeChatStream(HttpResponse& resp, const json& out, const std::string& id, int64_t created,
+                          const std::string& model) {
+    auto send = [&](const json& j) { resp.writeRaw("data: " + j.dump() + "\n\n"); };
+    auto chunk = [&](const json& delta, const json& finish) {
+        send(json{{"id", id},
+                  {"object", "chat.completion.chunk"},
+                  {"created", created},
+                  {"model", model},
+                  {"choices", json::array({{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}})}});
+    };
+    chunk(json{{"role", "assistant"}}, nullptr);
+    std::string fr = "stop";
+    if (out.contains("choices") && out["choices"].is_array() && !out["choices"].empty()) {
+        const json& ch = out["choices"][0];
+        if (ch.contains("finish_reason") && ch["finish_reason"].is_string())
+            fr = ch["finish_reason"].get<std::string>();
+        if (ch.contains("message") && ch["message"].is_object()) {
+            const json& msg = ch["message"];
+            if (msg.contains("content") && msg["content"].is_string()) {
+                std::string c = msg["content"].get<std::string>();
+                if (!c.empty()) chunk(json{{"content", c}}, nullptr);
+            }
+            if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
+                json tcs = json::array();
+                int i = 0;
+                for (auto& tc : msg["tool_calls"]) {
+                    tcs.push_back(json{{"index", i++},
+                                       {"id", tc.value("id", std::string(""))},
+                                       {"type", "function"},
+                                       {"function", tc.value("function", json::object())}});
+                }
+                chunk(json{{"tool_calls", tcs}}, nullptr);
+            }
+        }
+    }
+    chunk(json::object(), fr);
+    resp.writeRaw("data: [DONE]\n\n");
+    resp.end();
+}
+
 void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     json in = json::parse(req.body);
     auto msgs = parseMessages(in.value("messages", json::array()));
@@ -2029,6 +2704,11 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
         return;
     }
     Settings S = snapshotSettings(st);
+    std::string budgetWhy;
+    if (budgetExceeded(st, &budgetWhy)) {
+        resp.sendJson(429, errBody(budgetWhy).dump());
+        return;
+    }
     std::string modelRequested = requestedModelFor(in);
     bool stream = in.value("stream", false);
     ChatParams prm;
@@ -2047,24 +2727,34 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
     int64_t created = nowMs() / 1000;
 
     if (needsRawPassthrough(in)) {
+        bool tools = requestHasTools(in);
         auto cands = chatCandidates(st, route, in, S);
         if (cands.empty()) {
             resp.sendJson(502, errBody("no routes available — enable a provider or set a chain").dump());
             return;
         }
-        if (!stream) {
-            ApiPass r = passThroughCands(st, "/chat/completions", in, cands, "chat");
+        // Tool-bearing requests go upstream non-streamed so a shimmed text/tool result
+        // can be normalized before it reaches the client; a stream is synthesized after.
+        if (!stream || (tools && S.toolShim)) {
+            ApiPass r = passThroughCands(st, "/chat/completions", in, cands, "chat", tools);
             if (!r.ok) {
                 resp.sendJson(502, errBody(r.error).dump());
                 return;
             }
+            json out;
             try {
-                json out = json::parse(r.body);
-                out["xree_route"] = json{{"provider", r.provider}, {"model", r.model}};
-                resp.sendJson(200, out.dump());
+                out = json::parse(r.body);
             } catch (...) {
                 resp.sendJson(502, errBody("provider returned a non-JSON completion").dump());
+                return;
             }
+            out["xree_route"] = json{{"provider", r.provider}, {"model", r.model}};
+            if (!stream) {
+                resp.sendJson(200, out.dump());
+                return;
+            }
+            resp.beginStream(200, "text/event-stream; charset=utf-8");
+            synthesizeChatStream(resp, out, id, created, modelRequested);
             return;
         }
         ChatRun run;
@@ -2096,6 +2786,26 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
                     return;
                 }
                 st.respCache.erase(it);
+            }
+        }
+        std::string semNorm = in.value("model", std::string("")) + "|";
+        if (S.semanticCache) {
+            semNorm = normPromptBody(in);
+            std::set<std::string> words = wordSet(semNorm);
+            std::string model = in.value("model", std::string(""));
+            std::lock_guard<std::mutex> clk(st.cacheMtx);
+            int64_t now = nowMs();
+            for (auto it = st.semCache.begin(); it != st.semCache.end();) {
+                if (it->expires <= now) it = st.semCache.erase(it);
+                else ++it;
+            }
+            for (auto& e : st.semCache) {
+                if (e.model != model) continue;
+                if (jaccard(words, wordSet(e.norm)) >= S.semanticThreshold) {
+                    resp.setHeader("X-Xree-Cache", "semantic");
+                    resp.send(200, "application/json", e.body);
+                    return;
+                }
             }
         }
         std::string text;
@@ -2131,6 +2841,13 @@ void handleOpenAIChat(AppState& st, const HttpRequest& req, HttpResponse& resp) 
                 while (st.respCache.size() >= 100) st.respCache.erase(st.respCache.begin());
             }
             st.respCache[ckey] = AppState::CacheEntry{now + 600000, outStr};
+        }
+        if (S.semanticCache) {
+            std::string model = in.value("model", std::string(""));
+            std::lock_guard<std::mutex> clk(st.cacheMtx);
+            int64_t now = nowMs();
+            st.semCache.push_back(AppState::SemanticEntry{now + 600000, semNorm, model, outStr});
+            while (st.semCache.size() > 200) st.semCache.erase(st.semCache.begin());
         }
         resp.sendJson(200, outStr);
         return;
@@ -2493,6 +3210,11 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
     ApiRoute route = resolveApiModel(st, modelRequested);
     std::string id = "msg_" + hexId(24);
     int pt = estTokens(req.body);
+    std::string budgetWhy;
+    if (budgetExceeded(st, &budgetWhy)) {
+        resp.sendJson(429, json{{"type", "error"}, {"error", json{{"type", "rate_limit_error"}, {"message", budgetWhy}}}}.dump());
+        return;
+    }
 
     if (needsRawPassthrough(in)) {
         json oai = anthropicToOpenAI(in);
@@ -2502,7 +3224,7 @@ void handleAnthropicMessages(AppState& st, const HttpRequest& req, HttpResponse&
             return;
         }
         if (!stream) {
-            ApiPass r = passThroughCands(st, "/chat/completions", oai, cands, "chat");
+            ApiPass r = passThroughCands(st, "/chat/completions", oai, cands, "chat", requestHasTools(oai));
             if (!r.ok) {
                 resp.sendJson(502, json{{"type", "error"}, {"error", json{{"type", "api_error"}, {"message", r.error}}}}.dump());
                 return;
@@ -2822,10 +3544,19 @@ void handleV1Models(AppState& st, HttpResponse& resp) {
     Settings S = snapshotSettings(st);
     json list = json::array();
     std::set<std::string> seen;
-    for (auto& c : S.chain) {
-        if (c.empty() || !seen.insert(c).second) continue;
-        list.push_back(json{{"id", c}, {"object", "model"}, {"created", 0}, {"owned_by", "xree-chain"}});
+    auto add = [&](const std::string& id, const std::string& owner) {
+        if (id.empty() || !seen.insert(id).second) return;
+        json j = {{"id", id}, {"object", "model"}, {"created", 0}, {"owned_by", owner}};
+        json mi = modelInfo(id);
+        for (auto& [k, v] : mi.items()) j[k] = v;
+        list.push_back(j);
+    };
+    // Named chain profiles surface as selectable pseudo-models: xree/<name>.
+    for (auto& [name, chain] : S.profiles) {
+        if (name.empty() || chain.empty()) continue;
+        add("xree/" + name, "xree-profile");
     }
+    for (auto& c : S.chain) add(c, "xree-chain");
     for (auto& p : allProviders(st)) {
         if (p.kind != "chat" && p.kind != "horde") continue;
         ProviderCfg cfg = providerCfg(st, p.id);
@@ -2833,11 +3564,7 @@ void handleV1Models(AppState& st, HttpResponse& resp) {
         if (keysOf(cfg).empty() && !p.keyless) continue;
         std::string err;
         json models = fetchModels(st, p.id, false, err);
-        for (auto& m : models) {
-            auto s = m.get<std::string>();
-            if (!seen.insert(s).second) continue;
-            list.push_back(json{{"id", s}, {"object", "model"}, {"created", 0}, {"owned_by", p.id}});
-        }
+        for (auto& m : models) add(m.get<std::string>(), p.id);
     }
     resp.sendJson(200, json{{"object", "list"}, {"data", list}}.dump());
 }
@@ -2878,6 +3605,11 @@ void handleCompletions(AppState& st, const HttpRequest& req, HttpResponse& resp)
     ApiRoute route = resolveApiModel(st, modelRequested);
     std::string id = "cmpl-" + hexId(24);
     int64_t created = nowMs() / 1000;
+    std::string budgetWhy;
+    if (budgetExceeded(st, &budgetWhy)) {
+        resp.sendJson(429, errBody(budgetWhy).dump());
+        return;
+    }
 
     if (!stream) {
         std::string text;
@@ -2974,6 +3706,11 @@ void handleResponses(AppState& st, const HttpRequest& req, HttpResponse& resp) {
     std::string itemId = "msg_" + hexId(20);
     int64_t createdAt = nowMs() / 1000;
     int pt = estTokens(req.body);
+    std::string budgetWhy;
+    if (budgetExceeded(st, &budgetWhy)) {
+        resp.sendJson(429, errBody(budgetWhy).dump());
+        return;
+    }
 
     auto responseObj = [&](const std::string& status, const std::string& text, bool complete) {
         json out = {{"id", id},
@@ -3277,8 +4014,20 @@ void apiRoutesImpl(AppState& st, const HttpRequest& req, HttpResponse& resp) {
         resp.send(200, "text/html; charset=utf-8", kApiDocsHtml);
         return;
     }
-    if (!apiAuthorized(st, req)) {
+    std::string authToken;
+    if (!apiAuthorized(st, req, &authToken)) {
         resp.sendJson(401, errBody("invalid API key").dump());
+        return;
+    }
+    if (authToken != "master") {
+        std::string capWhy;
+        if (!clientQuotaAllow(st, authToken, &capWhy)) {
+            resp.sendJson(429, errBody(capWhy).dump());
+            return;
+        }
+    }
+    if (req.method == "GET" && req.path == "/metrics") {
+        resp.send(200, "text/plain; version=0.0.4; charset=utf-8", metricsText(st));
         return;
     }
     if (req.path == "/health" || req.path == "/v1/health") {
@@ -3349,22 +4098,29 @@ void recordStat(AppState& st, const std::string& provider, bool ok, int latencyM
 }
 
 void recordUsage(AppState& st, const UsageEvent& ev) {
-    std::lock_guard<std::mutex> lk(st.usageMtx);
-    std::string day = nowDay();
-    if (st.usageDay != day) {
-        st.usageDay = day;
-        st.usageToday.clear();
-    }
-    st.usage.push_front(ev);
-    while (st.usage.size() > 200) st.usage.pop_back();
-    bool ok = ev.status >= 200 && ev.status < 300 && !ev.provider.empty();
-    if (ok) st.usageToday[ev.provider] += 1;
-    usageSaveLocked(st);
     {
-        std::lock_guard<std::mutex> qlk(st.quotaMtx);
-        quotaAddLocked(st, ev.provider, ev.inTokens + ev.outTokens, ok);
-        quotaSaveLocked(st);
+        std::lock_guard<std::mutex> lk(st.usageMtx);
+        std::string day = nowDay();
+        if (st.usageDay != day) {
+            st.usageDay = day;
+            st.usageToday.clear();
+            st.clientKeyUsed.clear();
+            st.budgetTokensToday = 0;
+        }
+        st.usage.push_front(ev);
+        while (st.usage.size() > 200) st.usage.pop_back();
+        bool ok = ev.status >= 200 && ev.status < 300 && !ev.provider.empty();
+        if (ok) st.usageToday[ev.provider] += 1;
+        if (ev.kind == "chat" || ev.kind == "api")
+            st.budgetTokensToday += (int64_t)ev.inTokens + ev.outTokens;
+        usageSaveLocked(st);
+        {
+            std::lock_guard<std::mutex> qlk(st.quotaMtx);
+            quotaAddLocked(st, ev.provider, ev.inTokens + ev.outTokens, ok);
+            quotaSaveLocked(st);
+        }
     }
+    appendRequestLog(st, ev);
 }
 
 // true when a > b, comparing dotted numeric components (leading "v" ignored).
@@ -3687,11 +4443,27 @@ bool quotaBlocked(AppState& st, const std::string& id, std::string* why) {
 
 json quotaStatusJson(AppState& st) {
     json out = json::object();
+    // Seconds elapsed since UTC midnight, used to project when a daily cap will be hit.
+    time_t t = time(nullptr);
+    struct tm g;
+    gmtime_s(&g, &t);
+    double elapsed = std::max(1.0, g.tm_hour * 3600.0 + g.tm_min * 60.0 + g.tm_sec);
+    auto eta = [&](int cap, int used) -> int64_t {
+        if (cap <= 0 || used <= 0 || used >= cap) return -1;
+        double rate = used / elapsed;  // units per second so far today
+        if (rate <= 0) return -1;
+        return (int64_t)((cap - used) / rate);
+    };
     std::lock_guard<std::mutex> lk(st.mtx);
     std::lock_guard<std::mutex> qlk(st.quotaMtx);
     for (auto& [id, q] : st.settings.quotas) {
         auto& c = st.quotaUsed[id];
         quotaRollLocked(c);
+        double pressure = 0.0;
+        if (q.dailyReq > 0) pressure = std::max(pressure, (double)c.dayReq / q.dailyReq);
+        if (q.dailyTokens > 0) pressure = std::max(pressure, (double)c.dayTokens / q.dailyTokens);
+        if (q.monthlyReq > 0) pressure = std::max(pressure, (double)c.monthReq / q.monthlyReq);
+        if (q.monthlyTokens > 0) pressure = std::max(pressure, (double)c.monthTokens / q.monthlyTokens);
         out[id] = json{{"dailyReq", q.dailyReq},
                        {"dailyTokens", q.dailyTokens},
                        {"monthlyReq", q.monthlyReq},
@@ -3700,6 +4472,9 @@ json quotaStatusJson(AppState& st) {
                        {"dayTokens", c.dayTokens},
                        {"monthReq", c.monthReq},
                        {"monthTokens", c.monthTokens},
+                       {"dayReqEtaSec", eta(q.dailyReq, c.dayReq)},
+                       {"dayTokEtaSec", eta(q.dailyTokens, c.dayTokens)},
+                       {"pressure", pressure},
                        {"blocked", quotaHitLocked(st, id)}};
     }
     return out;
@@ -3760,6 +4535,11 @@ json appStateJson(AppState& st) {
                        {"fetchedAt", st.catalogFetchedAt},
                        {"error", st.catalogError}};
     }
+    int64_t budgetUsed = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.usageMtx);
+        budgetUsed = st.budgetTokensToday;
+    }
     json state = {{"app", "XreeAI"},
                   {"version", XREE_VERSION},
                   {"uiPort", st.uiPort},
@@ -3770,6 +4550,7 @@ json appStateJson(AppState& st) {
                   {"update", upd},
                   {"catalog", catalog},
                   {"quotaUsed", quotaStatusJson(st)},
+                  {"budget", json{{"limit", S.dailyTokenBudget}, {"used", budgetUsed}}},
                   {"providers", providers}};
     return state;
 }
@@ -3812,6 +4593,45 @@ void appInit(AppState& st, const std::string& dataDir) {
             if (s.contains("autoUpdate") && s["autoUpdate"].is_boolean()) S.autoUpdate = s["autoUpdate"].get<bool>();
             if (s.contains("catalogFeed") && s["catalogFeed"].is_boolean()) S.catalogFeed = s["catalogFeed"].get<bool>();
             if (s.contains("responseCache") && s["responseCache"].is_boolean()) S.responseCache = s["responseCache"].get<bool>();
+            if (s.contains("toolShim") && s["toolShim"].is_boolean()) S.toolShim = s["toolShim"].get<bool>();
+            if (s.contains("contextReroute") && s["contextReroute"].is_boolean()) S.contextReroute = s["contextReroute"].get<bool>();
+            if (s.contains("semanticCache") && s["semanticCache"].is_boolean()) S.semanticCache = s["semanticCache"].get<bool>();
+            if (s.contains("semanticThreshold") && s["semanticThreshold"].is_number())
+                S.semanticThreshold = std::clamp(s["semanticThreshold"].get<double>(), 0.5, 1.0);
+            if (s.contains("requestLog") && s["requestLog"].is_boolean()) S.requestLog = s["requestLog"].get<bool>();
+            if (s.contains("dailyTokenBudget") && s["dailyTokenBudget"].is_number())
+                S.dailyTokenBudget = std::clamp(s["dailyTokenBudget"].get<int>(), 0, 1000000000);
+            if (s.contains("profiles") && s["profiles"].is_object()) {
+                S.profiles.clear();
+                for (auto& [name, arr] : s["profiles"].items()) {
+                    if (name.empty() || name.size() > 32 || !arr.is_array()) continue;
+                    std::vector<std::string> chain;
+                    for (auto& v : arr) {
+                        if (!v.is_string()) continue;
+                        std::string e = trim(v.get<std::string>());
+                        if (!e.empty()) chain.push_back(e);
+                        if (chain.size() >= 40) break;
+                    }
+                    if (!chain.empty()) S.profiles[name] = chain;
+                }
+            }
+            if (s.contains("clientKeys") && s["clientKeys"].is_array()) {
+                S.clientKeys.clear();
+                int n = 0;
+                for (auto& v : s["clientKeys"]) {
+                    if (!v.is_object() || n >= 32) continue;
+                    std::string key = trim(v.value("key", std::string("")));
+                    if (key.empty() || key.size() > 128) continue;
+                    ClientKey ck;
+                    ck.label = trim(v.value("label", std::string("client")));
+                    if (ck.label.size() > 48) ck.label = ck.label.substr(0, 48);
+                    ck.dailyReq = v.contains("dailyReq") && v["dailyReq"].is_number()
+                                      ? std::clamp(v["dailyReq"].get<int>(), 0, 100000000)
+                                      : 0;
+                    S.clientKeys[key] = ck;
+                    n++;
+                }
+            }
             if (s.contains("quotas") && s["quotas"].is_object()) {
                 for (auto& [id, q] : s["quotas"].items()) {
                     if (!q.is_object() || !validProviderId(id)) continue;
@@ -4244,6 +5064,103 @@ void uiRoutes(AppState& st, const HttpRequest& req, HttpResponse& resp) {
             resp.sendJson(200, importKeys(st, req.body).dump());
             return;
         }
+        if (path == "/api/inspector" && req.method == "GET") {
+            resp.sendJson(200, json{{"entries", inspectorListJson(st)}}.dump());
+            return;
+        }
+        if (path == "/api/inspector/replay" && req.method == "POST") {
+            json in = json::parse(req.body);
+            std::string id = in.value("id", std::string(""));
+            std::string provider = trim(in.value("provider", std::string("")));
+            AppState::InspectorEntry e;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(st.inspectorMtx);
+                for (auto& x : st.inspector)
+                    if (x.id == id) { e = x; found = true; break; }
+            }
+            if (!found) {
+                resp.sendJson(404, json{{"ok", false}, {"error", "entry not found"}}.dump());
+                return;
+            }
+            json body;
+            try {
+                body = json::parse(e.body);
+            } catch (...) {
+                resp.sendJson(400, json{{"ok", false}, {"error", "stored body is not JSON"}}.dump());
+                return;
+            }
+            std::vector<Candidate> cands;
+            cands.push_back({provider.empty() ? e.provider : provider, e.model});
+            ApiPass r = passThroughCands(st, e.suffix.empty() ? "/chat/completions" : e.suffix, body, cands,
+                                         "replay", requestHasTools(body));
+            json preview = r.body.size() > 4000 ? r.body.substr(0, 4000) : r.body;
+            resp.sendJson(200, json{{"ok", r.ok},
+                                    {"status", r.status},
+                                    {"provider", r.provider},
+                                    {"model", r.model},
+                                    {"error", r.error},
+                                    {"body", preview}}
+                                    .dump());
+            return;
+        }
+        if (path == "/api/clientkeys" && req.method == "GET") {
+            json keys = json::array();
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                std::lock_guard<std::mutex> uk(st.usageMtx);
+                for (auto& [k, ck] : st.settings.clientKeys) {
+                    int used = 0;
+                    auto it = st.clientKeyUsed.find(k);
+                    if (it != st.clientKeyUsed.end()) used = it->second;
+                    keys.push_back(json{{"key", k}, {"label", ck.label}, {"dailyReq", ck.dailyReq}, {"used", used}});
+                }
+            }
+            resp.sendJson(200, json{{"keys", keys}}.dump());
+            return;
+        }
+        if (path == "/api/clientkeys" && req.method == "POST") {
+            json in = json::parse(req.body);
+            std::string action = in.value("action", std::string("generate"));
+            json created = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                auto& keys = st.settings.clientKeys;
+                if (action == "generate") {
+                    if (keys.size() >= 32) {
+                        resp.sendJson(400, json{{"ok", false}, {"error", "client key limit reached"}}.dump());
+                        return;
+                    }
+                    std::string tok;
+                    do { tok = "xk_" + hexId(24); } while (keys.count(tok));
+                    ClientKey ck;
+                    ck.label = trim(in.value("label", std::string("client")));
+                    if (ck.label.empty()) ck.label = "client";
+                    if (ck.label.size() > 48) ck.label = ck.label.substr(0, 48);
+                    ck.dailyReq = in.contains("dailyReq") && in["dailyReq"].is_number()
+                                      ? std::clamp(in["dailyReq"].get<int>(), 0, 100000000)
+                                      : 0;
+                    keys[tok] = ck;
+                    created = tok;
+                } else if (action == "revoke") {
+                    keys.erase(in.value("key", std::string("")));
+                } else if (action == "update") {
+                    std::string k = in.value("key", std::string(""));
+                    auto it = keys.find(k);
+                    if (it != keys.end()) {
+                        if (in.contains("label") && in["label"].is_string()) it->second.label = trim(in["label"].get<std::string>()).substr(0, 48);
+                        if (in.contains("dailyReq") && in["dailyReq"].is_number())
+                            it->second.dailyReq = std::clamp(in["dailyReq"].get<int>(), 0, 100000000);
+                    }
+                } else {
+                    resp.sendJson(400, json{{"ok", false}, {"error", "unknown action"}}.dump());
+                    return;
+                }
+            }
+            appSave(st);
+            resp.sendJson(200, json{{"ok", true}, {"key", created}}.dump());
+            return;
+        }
         resp.sendJson(404, json{{"error", "not found"}}.dump());
     } catch (const json::exception& e) {
         failResponse(resp, 400, json{{"error", std::string("bad request: ") + e.what()}});
@@ -4265,8 +5182,8 @@ bool startApiServer(AppState& st, std::string& err) {
     Settings S = snapshotSettings(st);
     int port = S.apiPort;
     std::string host = S.apiHost;
-    if (host == "0.0.0.0" && S.apiToken.empty()) {
-        err = "refusing to bind 0.0.0.0 without an API token";
+    if (host == "0.0.0.0" && S.apiToken.empty() && S.clientKeys.empty()) {
+        err = "refusing to bind 0.0.0.0 without an API token or client key";
         return false;
     }
     if (!st.apiServer.start(port, [&st](const HttpRequest& rq, HttpResponse& rs) { apiRoutes(st, rq, rs); }, host)) {
