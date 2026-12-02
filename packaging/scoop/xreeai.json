@@ -7,7 +7,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/rfhwef/XreeAI/releases/download/v1.6.0/XreeAI.exe",
-            "hash": "FILL: sha256 of the published v1.6.0 XreeAI.exe — run `sha256sum release/XreeAI.exe` after building the release"
+            "hash": "f878941699f17bea4cb29dd60533b4f1d23be8b35a6b572beb61b6a784076a5a"
         }
     },
     "bin": "XreeAI.exe",
